@@ -51,6 +51,7 @@ class RosBridge:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._mode_transition_lock = threading.Lock()
+        self._context: Any = None
         self._node: Any = None
         self._executor: Any = None
         self._thread: threading.Thread | None = None
@@ -99,6 +100,8 @@ class RosBridge:
             from fr_traction.msg import TractionHistory, TractionStatus
             from fr_traction.srv import SetTargetForce
             from rcl_interfaces.srv import SetParametersAtomically
+            from rclpy.context import Context
+            from rclpy.signals import SignalHandlerOptions
             from sensor_msgs.msg import JointState
             from std_msgs.msg import Empty, Int8
             from std_srvs.srv import Trigger
@@ -112,9 +115,11 @@ class RosBridge:
             # It can still run its original constant-force workflow.
             SetOperationMode = None
 
-        if not rclpy.ok():
-            rclpy.init(args=None)
-        self._node = rclpy.create_node("fr5_traction_workstation_bridge")
+        # Uvicorn owns SIGINT/SIGTERM and shuts this context down through
+        # the ASGI lifespan, after the pedal task publishes its final stop.
+        self._context = Context()
+        rclpy.init(args=None, context=self._context, signal_handler_options=SignalHandlerOptions.NO)
+        self._node = rclpy.create_node("fr5_traction_workstation_bridge", context=self._context)
         qos = 10
         history_qos = rclpy.qos.QoSProfile(
             depth=1,
@@ -184,7 +189,7 @@ class RosBridge:
             )
         from rclpy.executors import MultiThreadedExecutor
 
-        self._executor = MultiThreadedExecutor(num_threads=2)
+        self._executor = MultiThreadedExecutor(num_threads=2, context=self._context)
         self._executor.add_node(self._node)
         self._thread = threading.Thread(target=self._executor.spin, daemon=True)
         self._thread.start()
@@ -193,12 +198,21 @@ class RosBridge:
     def stop(self) -> None:
         self._started = False
         self._hold_publisher = None
+        self._timed_hold_publisher = None
+        self._heartbeat_publisher = None
         if self._executor is not None:
             self._executor.shutdown(timeout_sec=1.0)
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
         if self._node is not None:
             self._node.destroy_node()
+        if self._context is not None:
+            self._context.try_shutdown()
+        self._thread = None
         self._executor = None
         self._node = None
+        self._context = None
+        self._clients = {}
         self._parameter_clients = {}
 
     @staticmethod

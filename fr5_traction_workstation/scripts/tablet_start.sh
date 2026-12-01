@@ -28,6 +28,7 @@ mkdir -p "$RUN_DIR" "$LOG_DIR" "$PROFILE_DIR"
 START_STAMP="$(date +%Y%m%d_%H%M%S)"
 ROS_LOG="$LOG_DIR/ros_$START_STAMP.log"
 WEB_LOG="$LOG_DIR/web_$START_STAMP.log"
+FIREFOX_LOG="$LOG_DIR/firefox_$START_STAMP.log"
 STARTUP_LOG="$LOG_DIR/startup_$START_STAMP.log"
 
 show_error() {
@@ -109,9 +110,13 @@ export FR5_WORKSTATION_SUPERVISOR_PID="$$"
 # discovers live ROS publishers later; it never synthesizes robot feedback.
 setsid bash "$PROJECT_DIR/run_workstation.sh" 9>&- >"$WEB_LOG" 2>&1 &
 WEB_PID=$!
+web_probe_error=""
 web_is_ready() {
-  grep -Fq "Uvicorn running on ${URL%/}" "$WEB_LOG" &&
-    curl --max-time 1 -fsS "$URL" >/dev/null 2>&1
+  if ! grep -Fq "Uvicorn running on ${URL%/}" "$WEB_LOG"; then
+    web_probe_error="尚未收到网页进程的监听确认"
+    return 1
+  fi
+  web_probe_error="$(curl --noproxy '*' --max-time 1 -fsS --output /dev/null "$URL" 2>&1)"
 }
 for _ in {1..60}; do
   kill -0 "$WEB_PID" 2>/dev/null || {
@@ -127,12 +132,17 @@ for _ in {1..60}; do
   sleep 0.25
 done
 if ! web_is_ready; then
-  show_error "网页服务在规定时间内没有就绪。\n日志：$WEB_LOG"
+  show_error "网页服务在规定时间内没有就绪。\n${web_probe_error:-本机 HTTP 请求未通过}\n日志：$WEB_LOG"
   exit 5
 fi
 
-notify-send "骨伤牵引机器人工作站" "界面已启动，正在等待机械臂连接。" 2>/dev/null || true
-firefox --kiosk --no-remote --profile "$PROFILE_DIR" "$URL" 9>&- &
+proxy_preference='user_pref("network.proxy.type", 0);'
+# This dedicated Firefox profile serves only the local workstation.
+if [[ "$(tail -n 1 "$PROFILE_DIR/user.js" 2>/dev/null || true)" != "$proxy_preference" ]]; then
+  printf '\n%s\n' "$proxy_preference" >> "$PROFILE_DIR/user.js"
+fi
+notify-send "骨伤牵引机器人工作站" "正在打开操作页面，等待机械臂连接。" 2>/dev/null || true
+firefox --kiosk --no-remote --profile "$PROFILE_DIR" "${URL}?launch=$START_STAMP" 9>&- >"$FIREFOX_LOG" 2>&1 &
 FIREFOX_PID=$!
 
 log_startup() {
@@ -207,4 +217,11 @@ while kill -0 "$FIREFOX_PID" 2>/dev/null; do
   fi
   sleep 0.5
 done
-wait "$FIREFOX_PID" 2>/dev/null || true
+firefox_status=0
+wait "$FIREFOX_PID" 2>/dev/null || firefox_status=$?
+FIREFOX_PID=""
+if (( firefox_status != 0 )); then
+  log_startup "工作站窗口启动或运行失败，Firefox 退出码 $firefox_status。日志：$FIREFOX_LOG"
+  show_error "Firefox 工作站窗口启动或运行失败（退出码 $firefox_status）。\n日志：$FIREFOX_LOG"
+  exit 6
+fi

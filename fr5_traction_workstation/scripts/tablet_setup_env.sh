@@ -10,11 +10,6 @@ VENV_DIR="$WORKSPACE_ROOT/.venv"
 SDK_ROOT="$PROJECT_DIR/vendor/fairino-python-sdk"
 SDK_REVISION="62add0e6b7c7d2e157beaaa4485042c9d54e1f84"
 DESCRIPTION_ROOT="$ROS_WS/src/fairino_description"
-DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
-if [[ -z "$DESKTOP_DIR" || "$DESKTOP_DIR" == "$HOME" ]]; then
-  DESKTOP_DIR="$HOME/Desktop"
-fi
-DESKTOP_FILE="$DESKTOP_DIR/骨伤牵引机器人工作站.desktop"
 # The target machine is deployed on a mainland-China network. Prefix public
 # GitHub URLs with a streaming mirror by default; set GITHUB_MIRROR_PREFIX to
 # an empty string before running this script when direct GitHub is available.
@@ -122,20 +117,7 @@ rosdep install --from-paths \
 )
 
 echo "[6/6] 创建桌面双击启动图标"
-mkdir -p "$DESKTOP_DIR"
-cat > "$DESKTOP_FILE" <<EOF
-[Desktop Entry]
-Type=Application
-Name=骨伤牵引机器人工作站
-Comment=启动 FR5 控制、牵引服务和触摸屏操作页面
-Exec=$PROJECT_DIR/scripts/tablet_start.sh
-Icon=applications-engineering
-Terminal=false
-Categories=Utility;
-StartupNotify=true
-EOF
-chmod +x "$DESKTOP_FILE" "$PROJECT_DIR/scripts/tablet_start.sh"
-gio set "$DESKTOP_FILE" metadata::trusted true >/dev/null 2>&1 || true
+bash "$PROJECT_DIR/scripts/install_tablet_launcher.sh"
 
 echo
 echo "部署准备完成。"

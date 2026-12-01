@@ -157,6 +157,8 @@ cd /home/zhj/projects/robot/fr5_traction_workstation
 bash scripts/tablet_start.sh
 ```
 
+桌面图标还指向旧目录时，在一体机当前版本的工作站目录运行 `bash scripts/install_tablet_launcher.sh`。它用当前检出目录重建图标，并将上一份图标备份到 `~/.local/state/fr5-traction/tablet-launcher.previous.desktop`（若设置了 `XDG_STATE_HOME` 则使用该状态目录）。从双终端切回桌面模式时，先停稳并从原终端分别结束网页和 ROS。双击新图标后两项服务由桌面入口管理。
+
 监督器检查环境和 Firefox，确认本次启动的网页服务已经监听后打开全屏窗口。随后后台等待控制柜 20003，再启动 ROS。首次初始化失败时，确认本次 ROS 进程组完全退出后约 3 秒重试，每次最多等待驱动日志 45 秒。遇到已有控制栈或未确认进程组退出时保留网页并暂停重试。驱动已连接后发生运行故障，网页继续保留，等待人工处理。
 
 关闭该专用窗口（Alt+F4）会清理本次启动的网页和 ROS 进程组。重复双击提示使用现有窗口。桌面入口始终使用本项目版本 2 的 ROS 安装目录。需要开机启动时，按 ASUS 部署指南第 8 节配置自动登录与 autostart。
@@ -165,6 +167,7 @@ bash scripts/tablet_start.sh
 |---|---|
 | `~/.local/state/fr5-traction/logs/ros_*.log` | 桌面 ROS 启动和运行日志 |
 | `~/.local/state/fr5-traction/logs/web_*.log` | 桌面网页日志 |
+| `~/.local/state/fr5-traction/logs/firefox_*.log` | 专用 Firefox 启动及退出时的输出 |
 | `${XDG_RUNTIME_DIR:-/tmp}/fr5-traction-$UID/supervisor.lock` | 桌面单实例锁 |
 | `~/.local/share/fr5-traction/firefox-profile/` | 独立 Firefox 配置；snap 版改用 `~/snap/firefox/common/fr5-traction-profile/` |
 | `~/.local/state/fr5-traction/settings.json` | 网页持久化参数；可由 `FR5_WORKSTATION_SETTINGS_PATH` 覆盖 |
@@ -333,11 +336,14 @@ source ros2_overlay/install/setup.bash
 
   cd ..
   bash scripts/check_local_env.sh
+  bash scripts/install_tablet_launcher.sh
   bash scripts/tablet_start.sh
 )
 ```
 
 `tablet_start.sh` 自动启动版本 2 和网页，默认控制柜地址为 `192.168.57.2`，浏览器端口为 `8081`。若更新因现场本地修改失败，先保留并核对差异。首次安装或缺少依赖时使用 `scripts/tablet_setup_env.sh`。实体一体机的踏板由 Linux 直接读取，可用离线检查确认当前账号是否能读 CM6K。已有一体机设置文件会继续使用，启动后在「参数设置」核对现场配置。
+
+若网页日志已经出现 `Uvicorn running on http://127.0.0.1:8081`，但桌面启动器仍报未就绪，检查本机 HTTP 探测。启动器访问回环地址时绕过代理，并在超时提示里附实际探测错误。旧部署可从工作站目录临时执行 `no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost bash scripts/tablet_start.sh`，无需重新编译。此阶段尚未启动机械臂驱动。网页关停由 Uvicorn 处理信号，踏板停止消息和输入设备收尾后再销毁网页自己的 ROS 上下文。
 
 ### 偶发成功慢回包的继续策略（2026-10-28）
 

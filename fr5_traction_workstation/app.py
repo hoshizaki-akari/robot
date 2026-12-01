@@ -238,8 +238,10 @@ async def _poll_hold_input() -> None:
             await asyncio.sleep(0.04)
     finally:
         hold_input.stop()
-        bridge.publish_hold(0)
-        pedal.close()
+        try:
+            bridge.publish_hold(0)
+        finally:
+            pedal.close()
 
 
 @asynccontextmanager
@@ -254,16 +256,16 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
-        settings_sync.cancel()
-        auto_recovery.cancel()
-        pedal_input.cancel()
-        with suppress(asyncio.CancelledError):
-            await settings_sync
-        with suppress(asyncio.CancelledError):
-            await auto_recovery
-        with suppress(asyncio.CancelledError):
-            await pedal_input
-        bridge.stop()
+        tasks = (settings_sync, auto_recovery, pedal_input)
+        for task in tasks:
+            task.cancel()
+        try:
+            await asyncio.wait(tasks)
+            for task in tasks:
+                if not task.cancelled():
+                    task.result()
+        finally:
+            bridge.stop()
 
 
 app = FastAPI(title="FR5 Traction Workstation", lifespan=lifespan)

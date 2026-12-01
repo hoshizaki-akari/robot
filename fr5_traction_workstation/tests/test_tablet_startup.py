@@ -26,6 +26,8 @@ kind = sys.argv[1]
 if kind == "timeout":
     sys.exit(0 if (root / "robot_ready").exists() else 1)
 if kind == "curl":
+    if os.environ.get("http_proxy") and "--noproxy" not in sys.argv:
+        sys.exit(7)
     sys.exit(0 if (root / "web_started").exists() else 1)
 if kind == "snap":
     sys.exit(1)
@@ -41,6 +43,12 @@ if kind == "web":
     (root / "web_started").touch()
 elif kind == "firefox":
     assert (root / "web_started").exists(), "Browser opened before web server"
+    if (root / "fail_browser").exists():
+        print("Could not open the dedicated profile", file=sys.stderr, flush=True)
+        sys.exit(12)
+    assert sys.argv[-1].startswith("http://127.0.0.1:8081/?launch=")
+    profile = Path(sys.argv[sys.argv.index("--profile") + 1])
+    assert 'user_pref("network.proxy.type", 0);' in (profile / "user.js").read_text()
     (root / "browser_started").touch()
 elif kind == "ros":
     count = root / "ros_attempts"
@@ -157,6 +165,8 @@ class TabletStartupTest(unittest.TestCase):
         return int(path.read_text()) if path.exists() else 0
 
     def test_web_and_browser_open_before_robot_and_connect_when_ready(self):
+        self.environment["http_proxy"] = "http://127.0.0.1:9"
+        self.environment["no_proxy"] = ""
         self.start()
         self.assertEqual(0, self.attempts())
         (self.root / "robot_ready").touch()
@@ -197,6 +207,20 @@ class TabletStartupTest(unittest.TestCase):
         (self.root / "sdk_ready").touch()
         time.sleep(0.2)
         self.assertEqual(0, self.attempts())
+
+    def test_firefox_failure_is_logged_and_web_process_is_stopped(self):
+        (self.root / "fail_browser").touch()
+        result = subprocess.run(
+            ["bash", str(self.launcher)], env=self.environment,
+            capture_output=True, text=True, timeout=8, check=False,
+        )
+        self.assertEqual(6, result.returncode, result.stderr)
+        self.assertIn("退出码 12", result.stderr)
+        browser_log = next((self.root / "home/.local/state/fr5-traction/logs").glob("firefox_*.log"))
+        self.assertIn("Could not open the dedicated profile", browser_log.read_text())
+        self.assertEqual(0, self.attempts())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "web_pid").read_text()), 0)
 
     def test_supervisor_shutdown_cancels_waiting_and_cleans_components(self):
         self.start()
