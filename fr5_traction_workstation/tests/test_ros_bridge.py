@@ -115,6 +115,24 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(snapshot["connected"])
         self.assertFalse(snapshot["traction"]["valid"])
 
+    def test_hold_feedback_disarms_pedal_through_physical_teach_and_exit(self):
+        bridge = RosBridge()
+        bridge._started = True
+        with patch("backend.ros_bridge.time.monotonic", return_value=1.0):
+            bridge._on_joint_state(FakeJoint())
+            status = FakeTraction()
+            status.state = 1
+            status.hold_to_move = True
+            status.hold_direction = 0
+            status.hold_reverse_available = True
+            for message in ("实体拖动示教中", "等待示教退出后的静止反馈"):
+                status.message = message
+                bridge._on_traction(status)
+                self.assertFalse(bridge.hold_feedback().healthy)
+            status.message = "等待牵引"
+            bridge._on_traction(status)
+            self.assertTrue(bridge.hold_feedback().permits(-1))
+
 
 if __name__ == "__main__":
     unittest.main()

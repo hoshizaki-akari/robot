@@ -1,68 +1,49 @@
-const permissions = {
-  '本地操作': { settings: true, adjust: true, operate: true, records: true, clear: true },
-  '管理员': { settings: true, adjust: true, operate: true, records: true, clear: true },
-  '医生': { settings: true, adjust: true, operate: true, records: true, clear: false },
-  '操作员': { settings: false, adjust: true, operate: true, records: true, clear: false }
-};
-
-let sessionUser = { name: '本机操作员', role: '本地操作' };
-const TARGET_FORCE_MIN = 1;
-let tractionForceLimit = 100;
-let currentForce = 10;
-let confirmedForce = 10;
-let targetUpdatePending = false;
-let queuedTarget = null;
-let targetUpdateTimer = null;
-let operationMode = 2;
-let actualForce = 0;
-let activeRecord = null;
-let timerHandle = null;
-let records = [];
-let stateSocket = null;
-let reconnectHandle = null;
+const sessionUser = { name: '本机操作员', role: '本地操作' };
+const MODE_LABELS = { 0: '恒力牵引（历史）', 1: '牵引', 2: '拖拽', 3: '卸力' };
+const FEEDBACK_MAX_AGE_MS = 350;
+const INPUT_LEASE_MS = 300;
+const PRESENCE_REFRESH_MS = 100;
+const INPUT_REQUEST_TIMEOUT_MS = 180;
+const HOLD_BUTTONS = { increaseBtn: 1, decreaseBtn: -1 };
+let pageId;
+let nextPress = 0;
+let presenceSequence = 0;
+let presenceVisible = false;
+let presenceUntil = 0;
+let presencePending = null;
+let presenceSentAt = -Infinity;
+let streamControl = null;
+let streamEpoch = 1;
+let echoedChallenge = 0;
+let pageInterrupted = false;
+let simulation = false;
 let lastStateAt = 0;
 let dataOnline = false;
 let robotWasConnected = false;
+let holdEnabled = false;
 let calibrated = false;
-let directionAvailable = false;
-let directionLocked = false;
+let controllerReady = false;
+let inputFeedbackHealthy = true;
+let reverseAvailable = false;
+let forcePoseSupported = true;
+let hasDisplayedForce = false;
 let tractionState = 0;
-let pendingStart = false;
-let finishRequested = false;
+let holdDirection = 0;
+let stateMessage = '';
+let currentWorkStatus = '等待机械臂连接';
 let recoveryPending = false;
-let modeSwitchPending = false;
-let unloadPending = false;
-const MODE_LABELS = { 0: '恒力牵引（历史）', 1: '牵引', 2: '拖拽', 3: '卸力' };
-const ACTIVE_STATES = [3, 6, 7, 11, 12];
-const IDLE_STATES = [1, 2, 5, 8];
+let calibrationPending = false;
+let records = [];
+let historyPending = false;
+let stateSocket = null;
+let reconnectHandle = null;
 
-const TRACTION_STATE_LABELS = {
-  0: '连接中',
-  1: '等待校准',
-  2: '准备就绪',
-  3: '正在获取方向',
-  4: '正在校准',
-  5: '牵引停止',
-  6: '牵引中',
-  7: '卸力中',
-  8: '牵引停止',
-  9: '故障',
-  10: '已急停',
-  11: '拖拽中',
-  12: '已到达'
-};
-const ACTION_SUCCESS_MESSAGES = {
-  '/api/traction/prepare': '重新校准完成',
-  '/api/traction/start': '开始牵引',
-  '/api/traction/stop': '正在结束任务',
-  '/api/traction/unload': '开始卸力',
-  '/api/traction/emergency-recover': '急停已恢复'
-};
 const REASON_LABELS = {
   WRENCH_TIMEOUT: '力数据超时',
   EE_STATE_TIMEOUT: '位置数据超时',
   ROS2_CONTROL_ERROR: '运动控制异常',
   CARTESIAN_STOP_FAILED: '伺服停止未确认，请检查控制器后恢复',
+  CARTESIAN_STOP_RESPONSE_TIMEOUT: '伺服停止尚未确认，请检查设备后恢复',
   CALIBRATION_TOO_FEW_SAMPLES: '方向数据不足',
   LATERAL_FORCE_LIMIT: '横向力过大',
   LATERAL_FORCE: '横向力过大',
@@ -74,13 +55,29 @@ const REASON_LABELS = {
   POSITION_TRACTION_STOPPED: '目标牵引已结束',
   UNLOAD_COMPLETED: '卸力完成',
   UNLOAD_BELOW_5N: '卸力完成',
+  UNLOAD_AT_OR_BELOW_1N: '卸力完成',
   UNLOAD_TIMEOUT: '卸力超时已停止',
   TARGET_TRACTION_STOPPED: '目标牵引已结束',
+  PHYSICAL_TEACH_INTERRUPTED: '实体拖动示教已停止本次任务',
   SWITCHED_TO_UNLOADING: '已切换卸力',
-  DIRECTION_SEARCH_NO_FORCE: '未检测到有效受力，请调整绳带后重试',
+  DIRECTION_SEARCH_NO_FORCE: '未找到牵引方向。请松开，调整绳带后重新按住加力',
   DIRECTION_SEARCH_CONTACT_UNSTABLE: '搜索受力未保持稳定，已停止；请张紧绳带后重新开始',
+  DIRECTION_SEARCH_FORCE_ESTIMATE_UNCERTAIN: '受力估算接近找方向阈值，本次未锁向',
   DIRECTION_SEARCH_CANCELLED: '已取消方向获取',
   DIRECTION_SEARCH_FEEDBACK_INTERRUPTED: '方向获取因反馈中断而停止',
+  HOLD_JOINT_LIMIT: '已到关节提前限位',
+  HOLD_RELEASED: '已松开停止',
+  HOLD_RECORD_UNAVAILABLE: '无法保存牵引记录，请检查存储后重试',
+  HOLD_LIMITS_UNAVAILABLE: '位移检查未通过，已停止。请松开后重试',
+  HOLD_FEEDBACK_LOST: '运动反馈中断，已停止。请松开后重试',
+  HOLD_INTENT_LOST: '按住信号中断，已停止。请松开后重试',
+  HOLD_CONTROL_STALL: '运动指令更新中断，已停止。请松开后重试',
+  HOLD_INPUT_TIMEOUT: '网页按住信号超时，已停止',
+  HOLD_PAGE_LINK_LOST: '操作页面连接中断，已停止',
+  HOLD_PEDAL_INTERRUPTED: '踏板输入中断，已停止',
+  HOLD_PEDAL_DISCONNECTED: '踏板连接中断，已停止',
+  HOLD_INPUT_CONFLICT: '检测到两个冲突的操作输入，已停止',
+  HOLD_POSE_COMPENSATION_UNSUPPORTED: '当前位姿缺少力补偿样本，找方向已停止',
   UNLOAD_STOPPED: '卸力已结束',
   DIRECTION_SEARCH_EXHAUSTED: '未检测到有效受力，请调整绳带后重试'
 };
@@ -103,14 +100,9 @@ function simpleReason(value) {
   return REASON_LABELS[text] || (/[一-鿿]/.test(text) ? text : '操作失败');
 }
 
+
 function simpleErrorMessage(error) {
   const text = String(error?.message || '');
-  if (/target|目标牵引力|1 N and 100|1～100/i.test(text)) return `目标牵引力需在1～${tractionForceLimit}N`;
-  if (/mode|模式/i.test(text)) return '当前状态不能切换模式';
-  if (/direction/i.test(text)) return '暂无有效方向，请进入牵引后点击开始获取方向';
-  if (/calibrat/i.test(text)) return '自动校准尚未完成，请检查设备状态';
-  if (/unload|release/i.test(text)) return '卸力需已有有效方向且当前受力至少5N';
-  if (/state|rejected|not available|unavailable|不可用/i.test(text)) return '当前状态不能执行';
   return /[一-鿿]/.test(text) ? text : '操作失败，请检查设备';
 }
 
@@ -125,68 +117,25 @@ function recoveryErrorMessage(error) {
   return /[一-鿿]/.test(text) ? text : '恢复设备失败，请检查设备状态';
 }
 
-async function postJson(path, body = {}) {
+async function postJson(path, body = {}, { keepalive = false, controller, timeoutMs = 0 } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (sessionUser) {
     headers['X-Operator'] = encodeURIComponent(sessionUser.name);
     headers['X-Role'] = encodeURIComponent(sessionUser.role);
   }
   headers['X-Operation-Detail'] = encodeURIComponent(JSON.stringify(body));
-  const response = await fetch(path, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body)
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.detail || '操作失败');
-  return data;
-}
-
-function motionStateActive() {
-  return ACTIVE_STATES.includes(tractionState) || (tractionState === 5 && directionLocked);
-}
-
-function canUnload() {
-  return calibrated && directionAvailable && actualForce >= 5 &&
-    [1, 2, 5, 6, 8, 11, 12].includes(tractionState) && !pendingStart && !unloadPending && !modeSwitchPending;
-}
-
-function applyPermissions() {
-  if (!sessionUser) return;
-  const permission = permissions[sessionUser.role];
-  $('currentUser').textContent = sessionUser.name;
-  $('currentRole').textContent = sessionUser.role;
-  const motionActive = motionStateActive() || pendingStart || unloadPending || modeSwitchPending;
-  const liveTractionAdjustment = operationMode === 1 && [6, 12].includes(tractionState);
-  $('settingsBtn').disabled = !permission.settings || !dataOnline || motionActive;
-  $('targetForceVal').disabled = !permission.adjust || operationMode !== 1 ||
-    (motionActive && !liveTractionAdjustment);
-  const startStateReady = calibrated && !directionLocked && IDLE_STATES.includes(tractionState) &&
-    (operationMode !== 3 || canUnload());
-  $('startBtn').disabled = !permission.operate || !startStateReady || !dataOnline || pendingStart || modeSwitchPending;
-  $('stopBtn').disabled = !permission.operate || !motionStateActive() || !dataOnline || modeSwitchPending;
-  $('prepareBtn').disabled = !permission.operate || !dataOnline || motionActive ||
-    !IDLE_STATES.includes(tractionState);
-  $('unloadBtn').disabled = !permission.operate || !dataOnline || !canUnload() || modeSwitchPending;
-  const showStopAction = motionStateActive() || pendingStart || unloadPending;
-  $('startBtn').classList.toggle('slot-hidden', operationMode === 3 || showStopAction);
-  $('stopBtn').classList.toggle('slot-hidden', operationMode === 3 || !showStopAction);
-  $('enterDragBtn').classList.toggle('slot-hidden', operationMode !== 3);
-  const canEnter = permission.operate && dataOnline && calibrated &&
-    [1, 2, 3, 5, 6, 7, 8, 11, 12].includes(tractionState) &&
-    !pendingStart && !unloadPending && !modeSwitchPending && !recoveryPending;
-  $('enterModeBtn').disabled = !canEnter;
-  $('enterDragBtn').disabled = !canEnter;
-  $('enterModeLabel').textContent = operationMode === 1 ? '进入拖拽' : '进入牵引';
-  const recovering = tractionState === 10 || tractionState === 9;
-  $('recoverBtn').classList.toggle('slot-hidden', !recovering);
-  $('recoverBtn').disabled = !permission.operate || !dataOnline || recoveryPending;
-  document.querySelectorAll('.mode-state').forEach(indicator => {
-    indicator.classList.toggle('active', Number(indicator.dataset.mode) === operationMode);
-  });
-  $('startLabel').textContent = operationMode === 2 ? '开始拖拽' : '开始牵引';
-  $('stopLabel').textContent = operationMode === 2 ? '结束拖拽' : '结束牵引';
-  $('recordsBtn').disabled = !permission.records;
+  const request = controller || (timeoutMs ? new AbortController() : null);
+  const timer = timeoutMs ? setTimeout(() => request.abort(), timeoutMs) : null;
+  try {
+    const response = await fetch(path, {
+      method: 'POST', headers, keepalive, signal: request?.signal, body: JSON.stringify(body)
+    });
+    const data = await response.json();
+    if (!response.ok) throw Object.assign(new Error(data.detail || '操作失败'), { status: response.status });
+    return data;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 async function shutdownProgram() {
@@ -205,199 +154,10 @@ async function shutdownProgram() {
   }
 }
 
-function updateForceDisplay() {
-  currentForce = Math.round(currentForce);
-  $('targetForceVal').min = TARGET_FORCE_MIN;
-  $('targetForceVal').max = tractionForceLimit;
-  $('targetForceVal').value = currentForce;
-  $('targetForceDisplay').textContent = String(currentForce);
-  $('sliderMaximum').textContent = String(tractionForceLimit);
-  const span = Math.max(1, tractionForceLimit - TARGET_FORCE_MIN);
-  const progress = Math.max(0, Math.min(100,
-    ((currentForce - TARGET_FORCE_MIN) / span) * 100));
-  $('targetForceVal').style.setProperty('--slider-progress', `${progress}%`);
-}
-
-async function changeTarget(nextTarget) {
-  if (!sessionUser || !permissions[sessionUser.role].adjust) {
-    return toast('当前角色无权修改牵引参数');
-  }
-  const liveUpdateAllowed = activeRecord && operationMode === 1 && [6, 12].includes(tractionState);
-  if (activeRecord && !liveUpdateAllowed) return toast('当前模式运行中不能修改目标');
-  const numericTarget = Number(nextTarget);
-  if (!Number.isFinite(numericTarget) || numericTarget < TARGET_FORCE_MIN || numericTarget > tractionForceLimit) {
-    updateForceDisplay();
-    return toast(`目标牵引力请输入 1～${tractionForceLimit} N`);
-  }
-  currentForce = Math.round(numericTarget);
-  updateForceDisplay();
-  targetUpdatePending = true;
-  applyPermissions();
-  try {
-    await postJson('/api/traction/target', { target_force_n: currentForce });
-    confirmedForce = currentForce;
-    targetUpdatePending = false;
-    applyPermissions();
-    return true;
-  } catch (error) {
-    targetUpdatePending = false;
-    if (queuedTarget === null) currentForce = confirmedForce;
-    updateForceDisplay();
-    applyPermissions();
-    toast(simpleErrorMessage(error));
-    return false;
-  } finally {
-    if (queuedTarget !== null) flushQueuedTarget();
-  }
-}
-
-async function flushQueuedTarget() {
-  if (targetUpdatePending || queuedTarget === null) return;
-  const target = queuedTarget;
-  queuedTarget = null;
-  await changeTarget(target);
-}
-
-function queueSliderTarget(rawTarget, immediate = false) {
-  const target = Math.max(TARGET_FORCE_MIN,
-    Math.min(tractionForceLimit, Math.round(Number(rawTarget))));
-  currentForce = target;
-  queuedTarget = target;
-  updateForceDisplay();
-  if (immediate) {
-    clearTimeout(targetUpdateTimer);
-    targetUpdateTimer = setTimeout(() => {
-      targetUpdateTimer = null;
-      flushQueuedTarget();
-    }, 0);
-  } else if (targetUpdateTimer === null) {
-    targetUpdateTimer = setTimeout(() => {
-      targetUpdateTimer = null;
-      flushQueuedTarget();
-    }, 50);
-  }
-}
-
-function applyForceLimit(limit) {
-  const numericLimit = Number(limit);
-  tractionForceLimit = Number.isFinite(numericLimit) && numericLimit >= TARGET_FORCE_MIN
-    ? Math.floor(numericLimit) : 100;
-  if (currentForce > tractionForceLimit) currentForce = tractionForceLimit;
-  updateForceDisplay();
-}
-
-async function loadSettings() {
-  try {
-    const response = await fetch('/api/settings', { cache: 'no-store' });
-    if (!response.ok) return;
-    const settings = await response.json();
-    applyForceLimit(settings.traction_force_limit_n);
-  } catch (_) {
-    applyForceLimit(100);
-  }
-}
-
-async function startTraction() {
-  if (!sessionUser || !permissions[sessionUser.role].operate) return;
-  if (modeSwitchPending || pendingStart) return toast('正在等待控制器接管');
-  if (!dataOnline) return toast('设备未连接');
-  if (!calibrated || !IDLE_STATES.includes(tractionState)) {
-    return toast('设备尚未就绪，请等待自动校准或检查设备状态');
-  }
-  if (operationMode === 3) return unloadTraction();
-  if (![1, 2].includes(operationMode)) return toast('请选择当前支持的牵引模式');
-  const requestedTarget = Number($('targetForceVal').value);
-  if (operationMode === 1 && (!Number.isFinite(requestedTarget) ||
-      requestedTarget < TARGET_FORCE_MIN || requestedTarget > tractionForceLimit)) {
-    return toast(`目标牵引力请输入 1～${tractionForceLimit} N`);
-  }
-  // The manager locks an available direction, or searches along tool -Z.
-  // Direction discovery never requires a separate browser confirmation.
-  finishRequested = false;
-  pendingStart = true;
-  $('workStatus').textContent = '正在开始';
-  $('workStatus').classList.add('running');
-  applyPermissions();
-  try {
-    if (operationMode === 1) {
-      // Always send the value currently shown before each new run.
-      currentForce = Math.round(requestedTarget);
-      updateForceDisplay();
-      await postJson('/api/traction/target', { target_force_n: currentForce });
-    }
-    await postJson('/api/traction/start');
-  } catch (error) {
-    pendingStart = false;
-    applyPermissions();
-    return toast(simpleErrorMessage(error));
-  }
-  applyPermissions();
-  toast(operationMode === 2 ? '开始拖拽' : '开始牵引；无有效方向时将自动获取');
-}
-
-async function unloadTraction() {
-  if (!sessionUser || !permissions[sessionUser.role].operate || !dataOnline) return;
-  if (!canUnload()) return toast('卸力需已有有效方向且当前受力至少5N');
-  unloadPending = true;
-  finishRequested = false;
-  applyPermissions();
-  try {
-    await postJson('/api/traction/unload');
-    toast('开始卸力，低于5N自动停止');
-  } catch (error) {
-    toast(simpleErrorMessage(error));
-  } finally {
-    unloadPending = false;
-    applyPermissions();
-  }
-}
-
-function beginLocalRecord() {
-  if (activeRecord) return;
-  pendingStart = false;
-  activeRecord = { startedAt: Date.now() };
-  $('workStatus').textContent = tractionState === 3 ? '正在获取方向' :
-    (tractionState === 7 ? '卸力中' : (operationMode === 2 ? '拖拽中' : '牵引中'));
-  $('workStatus').classList.add('running');
-  const startAt = Date.now();
-  timerHandle = setInterval(() => {
-    const seconds = Math.floor((Date.now() - startAt) / 1000);
-    $('recordTimer').textContent =
-      `记录中 ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
-  }, 1000);
-}
-
-function saveFinishedRecord(status) {
-  pendingStart = false;
-  finishRequested = false;
-  if (!activeRecord) return;
-  clearInterval(timerHandle);
-  activeRecord = null;
-  $('recordTimer').textContent = '未开始记录';
-  $('workStatus').textContent = status === '已完成' ? '已结束' : '已急停';
-  $('workStatus').classList.remove('running');
-  applyPermissions();
-  renderRecords();
-  refreshHistory();
-}
-
-async function finishTraction(status = '已完成') {
-  if (!motionStateActive()) return toast('当前没有正在执行的任务');
-  try {
-    await postJson('/api/traction/stop');
-  } catch (error) {
-    return toast(simpleErrorMessage(error));
-  }
-  finishRequested = true;
-  $('workStatus').textContent = '正在结束';
-  $('workStatus').classList.add('running');
-  applyPermissions();
-  toast(status === '已完成' ? (operationMode === 2 ? '结束拖拽' : '正在结束牵引') : '正在停止');
-}
-
 async function recoverDevice() {
   if (recoveryPending || !dataOnline || ![9, 10].includes(tractionState)) return;
   recoveryPending = true;
+  stopLocalInput();
   applyPermissions();
   try {
     await postJson('/api/traction/emergency-recover');
@@ -406,23 +166,6 @@ async function recoverDevice() {
     toast(recoveryErrorMessage(error));
   } finally {
     recoveryPending = false;
-    applyPermissions();
-  }
-}
-
-async function enterMode(requestedMode) {
-  if (modeSwitchPending || pendingStart || unloadPending || !dataOnline ||
-      !calibrated || ![1, 2].includes(requestedMode) || [9, 10].includes(tractionState)) return;
-  modeSwitchPending = true;
-  applyPermissions();
-  try {
-    const result = await postJson('/api/traction/enter-mode', {mode: requestedMode});
-    if (result.snapshot) handleState(result.snapshot);
-    toast('已进入对应状态，请点击开始');
-  } catch (error) {
-    toast(simpleErrorMessage(error));
-  } finally {
-    modeSwitchPending = false;
     applyPermissions();
   }
 }
@@ -436,8 +179,8 @@ function renderRecords() {
     && (!status || record.status === status)
   );
   $('recordsBody').innerHTML = list.length
-    ? list.map(record => `<tr><td>${record.id}</td><td>${record.mode}</td><td>${record.start}</td><td>${record.end}</td><td>${record.operator}</td><td>${record.role}</td><td>${record.target}</td><td>${record.average}</td><td>${record.maximum}</td><td>${record.status}</td><td>${record.reason}</td><td><button class="secondary-btn row-export-btn" data-export-session="${record.id}">导出日志</button></td></tr>`).join('')
-    : '<tr><td colspan="12" class="empty">暂无符合条件的牵引记录</td></tr>';
+    ? list.map(record => `<tr><td>${record.id}</td><td>${record.mode}</td><td>${record.start}</td><td>${record.end}</td><td>${record.operator}</td><td>${record.role}</td><td>${record.average}</td><td>${record.maximum}</td><td>${record.status}</td><td>${record.reason}</td><td><button class="secondary-btn row-export-btn" data-export-session="${record.id}">导出日志</button></td></tr>`).join('')
+    : '<tr><td colspan="11" class="empty">暂无符合条件的牵引记录</td></tr>';
 }
 
 function builtinTimeText(value) {
@@ -446,6 +189,8 @@ function builtinTimeText(value) {
 }
 
 async function refreshHistory() {
+  if (historyPending) return;
+  historyPending = true;
   try {
     const response = await fetch('/api/traction/history', { cache: 'no-store' });
     if (!response.ok) return;
@@ -459,7 +204,6 @@ async function refreshHistory() {
         end: builtinTimeText(summary.end_time),
         operator: summary.operator || '--',
         role: summary.role || '系统',
-        target: Number(summary.target_force_n || 0).toFixed(1),
         average: Number(summary.average_force_n || 0).toFixed(1),
         maximum: Number(summary.max_force_n || 0).toFixed(1),
         status: Number(summary.final_state) === 8 ? '已完成' : '异常终止',
@@ -468,6 +212,8 @@ async function refreshHistory() {
     renderRecords();
   } catch (_) {
     // The page remains usable; the next poll retries without fabricating data.
+  } finally {
+    historyPending = false;
   }
 }
 
@@ -487,275 +233,401 @@ function exportSession(sessionId) {
   link.click();
 }
 
-const canvas = $('forceCanvas');
-const context = canvas.getContext('2d');
-let forceHistory = [];
-const FORCE_HISTORY_WINDOW_MS = 60000;
-
-function resizeCanvas() {
-  const rectangle = canvas.getBoundingClientRect();
-  canvas.width = Math.max(100, rectangle.width);
-  canvas.height = Math.max(100, rectangle.height);
-  drawCurve();
+function foreground() {
+  return !pageInterrupted && !document.hidden &&
+    document.querySelectorAll('.modal-mask:not(.hidden)').length === 0;
 }
 
-function drawCurve() {
-  const width = canvas.width;
-  const height = canvas.height;
-  const plot = { left: 36, top: 12, right: width - 10, bottom: height - 24 };
-  const plotWidth = Math.max(1, plot.right - plot.left);
-  const plotHeight = Math.max(1, plot.bottom - plot.top);
-  context.clearRect(0, 0, width, height);
-  context.fillStyle = '#f8fafc';
-  context.fillRect(0, 0, width, height);
-  context.strokeStyle = '#e2e8f0';
-  context.lineWidth = 1;
-  for (let index = 0; index <= 4; index += 1) {
-    const y = plot.top + plotHeight * index / 4;
-    context.beginPath();
-    context.moveTo(plot.left, y);
-    context.lineTo(plot.right, y);
-    context.stroke();
+function freshState() {
+  return performance.now() - lastStateAt < FEEDBACK_MAX_AGE_MS;
+}
+
+function freshFeedback() {
+  return dataOnline && freshState();
+}
+
+function isTeaching() {
+  return tractionState === 11 || (!controllerReady && stateMessage.includes('示教'));
+}
+
+function canContinue() {
+  return Boolean(pageId) && foreground() && freshFeedback() && inputFeedbackHealthy && holdEnabled && calibrated &&
+    !recoveryPending && !calibrationPending && ![0, 4, 9, 10].includes(tractionState) && !isTeaching();
+}
+
+function canStart(direction) {
+  return canContinue() && operationPageReady() &&
+    controllerReady && holdDirection === 0 &&
+    (direction > 0 || reverseAvailable);
+}
+
+function operationPageReady() {
+  return simulation || (streamControl
+    ? presenceVisible && streamControl.epoch === streamEpoch
+    : performance.now() < presenceUntil);
+}
+
+function applyPermissions() {
+  $('currentUser').textContent = sessionUser.name;
+  $('currentRole').textContent = sessionUser.role;
+  const held = inputHold.direction() || (freshFeedback() ? holdDirection : 0);
+  const waitingForPage = !simulation && controllerReady && freshFeedback() &&
+    holdEnabled && calibrated && held === 0 && ![0, 4, 9, 10].includes(tractionState);
+  const pageBlock = waitingForPage ? (
+    !foreground() ? '请返回工作站页面' :
+      streamControl?.busy ? '另一个页面正在控制' :
+        !operationPageReady() ? (streamControl ? '等待页面控制连接' : '正在确认操作页面') : ''
+  ) : '';
+  $('workStatus').textContent = pageBlock || currentWorkStatus;
+  for (const [id, direction] of Object.entries(HOLD_BUTTONS)) {
+    const button = $(id);
+    button.setAttribute('aria-disabled', String(!canStart(direction)));
+    button.setAttribute('aria-pressed', String(held === direction));
+    button.classList.toggle('is-held', held === direction);
+    button.title = direction < 0 && !reverseAvailable
+      ? '还没有可用于减力的牵引方向' : '按住移动，松开停止';
   }
-  for (let index = 0; index <= 6; index += 1) {
-    const x = plot.left + plotWidth * index / 6;
-    context.beginPath();
-    context.moveTo(x, plot.top);
-    context.lineTo(x, plot.bottom);
-    context.stroke();
-  }
+  const faulted = [9, 10].includes(tractionState);
+  $('recoverBtn').classList.toggle('slot-hidden', !faulted);
+  $('recoverBtn').disabled = !freshFeedback() || recoveryPending;
+  $('prepareBtn').disabled = !freshFeedback() || !holdEnabled || !controllerReady ||
+    faulted || held !== 0 || recoveryPending || calibrationPending;
+}
 
-  let peak = Math.max(currentForce, actualForce, 0);
-  forceHistory.forEach(point => {
-    peak = Math.max(peak, point.actual, point.target);
-  });
-  const scaleSteps = [20, 40, 60, 80, 100, 120, 150];
-  const desiredMaximum = peak * 1.1;
-  const maximum = scaleSteps.find(value => value >= desiredMaximum) ||
-    Math.ceil(desiredMaximum / 50) * 50;
-  const now = Date.now();
-  const start = now - FORCE_HISTORY_WINDOW_MS;
-  const xFor = timestamp => plot.left +
-    Math.max(0, Math.min(1, (timestamp - start) / FORCE_HISTORY_WINDOW_MS)) * plotWidth;
-  const yFor = value => plot.bottom -
-    Math.max(0, Math.min(1, value / maximum)) * plotHeight;
-
-  if (forceHistory.length) {
-    context.save();
-    context.beginPath();
-    context.rect(plot.left, plot.top, plotWidth, plotHeight);
-    context.clip();
-
-    context.strokeStyle = '#16a34a';
-    context.lineWidth = 2.5;
-    context.setLineDash([9, 7]);
-    context.beginPath();
-    forceHistory.forEach((point, index) => {
-      const x = xFor(point.time);
-      const y = yFor(point.target);
-      if (!index) {
-        context.moveTo(x, y);
-      } else {
-        const previousY = yFor(forceHistory[index - 1].target);
-        context.lineTo(x, previousY);
-        context.lineTo(x, y);
+async function sendPresence(visible) {
+  if (streamControl) {
+    if (!visible && presenceVisible) {
+      streamEpoch++;
+      if (stateSocket?.readyState === 1) {
+        stateSocket.send(JSON.stringify({visible: false, epoch: streamEpoch}));
       }
-    });
-    context.stroke();
-
-    context.strokeStyle = '#2680eb';
-    context.lineWidth = 3;
-    context.setLineDash([]);
-    context.beginPath();
-    forceHistory.forEach((point, index) => {
-      const x = xFor(point.time);
-      const y = yFor(point.actual);
-      index ? context.lineTo(x, y) : context.moveTo(x, y);
-    });
-    context.stroke();
-    context.restore();
+    }
+    const challenge = streamControl.challenge;
+    presenceVisible = visible;
+    if (challenge !== echoedChallenge && stateSocket?.readyState === 1) {
+      stateSocket.send(JSON.stringify({
+        visible: visible ? true : undefined, watch_pedal: true, epoch: streamEpoch, challenge
+      }));
+      echoedChallenge = challenge;
+    }
+    return;
   }
-
-  context.fillStyle = '#64748b';
-  context.font = '12px "Microsoft YaHei", sans-serif';
-  context.textAlign = 'right';
-  context.fillText(String(maximum), plot.left - 6, plot.top + 4);
-  context.fillText(String(Math.round(maximum / 2)), plot.left - 6, plot.top + plotHeight / 2 + 4);
-  context.fillText('0', plot.left - 6, plot.bottom + 4);
-  context.textAlign = 'left';
-  context.fillText('−60秒', plot.left, height - 6);
-  context.textAlign = 'right';
-  context.fillText('现在', plot.right, height - 6);
+  if (simulation || !pageId || (visible && presencePending) || (!visible && !presenceVisible)) return;
+  const startedAt = performance.now();
+  if (visible && presenceVisible && startedAt - presenceSentAt < PRESENCE_REFRESH_MS) return;
+  const sequence = ++presenceSequence;
+  presenceVisible = visible;
+  if (visible) presenceSentAt = startedAt;
+  const controller = visible ? new AbortController() : null;
+  if (!visible) {
+    presenceUntil = 0;
+    presencePending?.abort();
+  }
+  presencePending = controller;
+  try {
+    const response = await postJson('/api/traction/pedal-presence', {
+      page_id: pageId, sequence, visible, sent_at_ms: Date.now()
+    }, { keepalive: !visible, controller, timeoutMs: visible ? INPUT_REQUEST_TIMEOUT_MS : 0 });
+    if (visible && sequence === presenceSequence && response.success) {
+      presenceUntil = startedAt + INPUT_LEASE_MS;
+    }
+  } catch (_) {
+    // The backend expires the presence signal independently if this request is lost.
+  } finally {
+    if (controller === presencePending) presencePending = null;
+    applyPermissions();
+  }
 }
 
-function appendForceSample(actual, target) {
-  const now = Date.now();
-  forceHistory.push({ time: now, actual: Number(actual) || 0, target: Number(target) || 0 });
-  const cutoff = now - FORCE_HISTORY_WINDOW_MS;
-  while (forceHistory.length && forceHistory[0].time < cutoff) forceHistory.shift();
+function updatePresence() {
+  // Foreground presence and permission to move are independent. A live page
+  // can keep its lease while the controller finishes a stop or physical teach.
+  void sendPresence(foreground() && freshState() &&
+    !recoveryPending && !calibrationPending &&
+    (holdEnabled || presenceVisible) && ![9, 10].includes(tractionState));
+}
+
+const inputHold = createPressHold({
+  canStart, canContinue,
+  send: (action, direction, press_id) => postJson('/api/traction/hold', {
+    action, direction, press_id, page_id: pageId, sent_at_ms: Date.now(),
+    stream_challenge: streamControl?.challenge
+  }, action === 'stop' ? { keepalive: true } : { timeoutMs: INPUT_REQUEST_TIMEOUT_MS }),
+  makeId: () => pageId + ':' + (++nextPress),
+  onChange: applyPermissions,
+  onFailure: error => toast(simpleErrorMessage(error))
+});
+
+function stopLocalInput() {
+  inputHold.reset();
+  void sendPresence(false);
+}
+
+function renderConnection() {
+  const offline = robotWasConnected ? '机械臂连接中断' : '等待机械臂连接';
+  $('armStatus').textContent = dataOnline ? '通信正常' : offline;
+  $('armStatus').classList.toggle('offline', !dataOnline);
+  if (!dataOnline) {
+    currentWorkStatus = offline;
+    $('workStatus').classList.remove('running');
+  }
+}
+
+function renderTension(sample, ropeSlack) {
+  const hasForce = dataOnline && calibrated && Number.isFinite(sample) && sample >= 0;
+  const tensionDetected = hasForce && (typeof ropeSlack === 'boolean' ? !ropeSlack : sample >= 1);
+  const tensionState = $('tensionState');
+  tensionState.textContent = !hasForce ? '—' : tensionDetected ? '张紧' : '松弛';
+  tensionState.classList.toggle('tight', tensionDetected);
+  const forceCoverage = $('forceCoverage');
+  forceCoverage.hidden = !hasForce || forcePoseSupported;
+  forceCoverage.textContent = '力值与松紧为模型估算';
 }
 
 function handleState(state) {
-  lastStateAt = Date.now();
+  lastStateAt = performance.now();
+  streamControl = state.input_control || null;
   const traction = state.traction || {};
-  tractionState = Number(traction.state || 0);
-  operationMode = Number(traction.operation_mode ?? 2);
-  calibrated = traction.calibrated === true;
-  directionAvailable = traction.direction_available === true;
-  directionLocked = traction.direction_locked === true;
-  const rosTargetForce = Number(traction.target_force_n);
-  if (!targetUpdatePending && queuedTarget === null && document.activeElement !== $('targetForceVal') &&
-      Number.isFinite(rosTargetForce) &&
-      rosTargetForce >= TARGET_FORCE_MIN && rosTargetForce <= tractionForceLimit) {
-    currentForce = Math.round(rosTargetForce);
-    confirmedForce = currentForce;
-    updateForceDisplay();
-  }
-  if (motionStateActive()) beginLocalRecord();
-  if (IDLE_STATES.includes(tractionState) && !directionLocked && activeRecord) {
-    saveFinishedRecord('已完成');
-  }
-  if (activeRecord && [9, 10].includes(tractionState) && !pendingStart) {
-    saveFinishedRecord('紧急终止');
-  }
-  if (pendingStart && [9, 10].includes(tractionState)) {
-    pendingStart = false;
-    toast(simpleReason(traction.fault_code || traction.stop_reason) || '开始失败');
-  }
+  const previousDirection = holdDirection;
   dataOnline = state.connected === true;
+  simulation = state.simulation === true;
+  holdEnabled = traction.hold_to_move === true;
+  calibrated = traction.calibrated === true;
+  controllerReady = traction.ready === true;
+  inputFeedbackHealthy = traction.hold_input_feedback_healthy !== false;
+  reverseAvailable = traction.hold_reverse_available === true;
+  forcePoseSupported = traction.pose_compensation_enabled !== true || traction.pose_compensation_supported === true;
+  tractionState = Number(traction.state || 0);
+  stateMessage = String(traction.message || '');
+  const direction = Number(traction.hold_direction);
+  holdDirection = direction === 1 || direction === -1 ? direction : 0;
   if (dataOnline) robotWasConnected = true;
-  const robotOfflineLabel = robotWasConnected ? '机械臂连接中断' : '等待机械臂连接';
-  $('armStatus').textContent = dataOnline ? '通信正常' : robotOfflineLabel;
-  $('armStatus').classList.toggle('offline', !dataOnline);
-  const joints = state.fr5 && state.fr5.joint_position_deg;
+
+  if (previousDirection !== 0 && holdDirection === 0 && previousDirection === inputHold.direction()) {
+    inputHold.stop();
+  }
+  inputHold.sync();
+  updatePresence();
+  renderConnection();
+
+  const joints = state.fr5?.joint_position_deg;
   if (Array.isArray(joints) && joints.length === 6) {
     window.latestFR5Joints = joints;
-    if (window.updateFR5Joints) window.updateFR5Joints(joints);
+    window.updateFR5Joints?.(joints);
   }
-  if (state.ag95 && window.updateAG95) {
-    window.updateAG95(state.ag95.position_raw);
-  }
-
-  const lockedDirection = Array.isArray(traction.locked_direction_base)
+  const lockedDirection = Array.isArray(traction.locked_direction_base) && traction.direction_available
     ? traction.locked_direction_base : null;
-  if (window.updateTractionDirection) {
-    // The displayed arrow follows the manager's two-second direction sample,
-    // then remains fixed for the complete run, including the hold phase.
-    window.updateTractionDirection(directionAvailable ? lockedDirection : null);
-  }
-  actualForce = Number(traction.actual_force_n || 0);
-  $('actualForceVal').textContent = actualForce.toFixed(1);
-  const tensionDetected = actualForce >= 1.0;
-  $('tensionState').textContent = tensionDetected ? '张紧' : '松弛';
-  $('tensionState').classList.toggle('tight', tensionDetected);
-  $('directionState').textContent = tractionState === 3 ? '正在获取方向' :
-    (directionLocked ? '方向已锁定' : (directionAvailable ? '方向已更新' : '等待施力'));
-  $('directionState').classList.toggle('following', tractionState === 3);
-  $('prepareBtn').title = calibrated
-    ? '已校准；仅在牵引带松弛且机械臂静止时重新校准'
-    : '等待后台完成自动校准；牵引带应保持松弛';
+  window.updateTractionDirection?.(dataOnline ? lockedDirection : null);
 
-  if (activeRecord) {
-    $('workStatus').textContent = tractionState === 7
-      ? '卸力中'
-      // The controller may still report the previous stop reason while a new
-      // run is active. The live traction state always takes priority.
-      : (ACTIVE_STATES.includes(tractionState)
-        ? TRACTION_STATE_LABELS[tractionState]
-        : (simpleReason(traction.fault_code || traction.stop_reason) || '牵引中'));
-    $('workStatus').classList.add('running');
-  } else if (!dataOnline) {
-    $('workStatus').textContent = robotOfflineLabel;
-    $('workStatus').classList.remove('running');
-  } else {
-    $('workStatus').textContent = TRACTION_STATE_LABELS[tractionState] || '设备状态';
-    $('workStatus').classList.remove('running');
+  const sample = traction.actual_force_n;
+  if (simulation && Number.isFinite(state.simulation_position_mm)) {
+    const previewTravel = $('previewTravel');
+    if (previewTravel) previewTravel.textContent = state.simulation_position_mm.toFixed(1);
   }
+  if (dataOnline && holdDirection !== 0 && Number.isFinite(sample) && sample >= 0) {
+    hasDisplayedForce = true;
+    $('actualForceVal').textContent = sample.toFixed(1);
+    const bar = $('actualForceBar');
+    bar.value = Math.min(Number(bar.max) || 100, sample);
+  } else if (dataOnline && !forcePoseSupported && !hasDisplayedForce) {
+    $('actualForceVal').textContent = '—';
+  }
+  renderTension(sample, traction.hold_rope_slack);
+  $('directionState').textContent = !dataOnline ? '—' : tractionState === 3 ? '正在获取方向' :
+    traction.direction_locked ? '已锁定' : traction.direction_available ? '方向可用' : '待确认';
+  $('directionState').classList.toggle('following', dataOnline && tractionState === 3);
+  const pedalStatus = $('pedalStatus');
+  pedalStatus.hidden = typeof state.pedal_connected !== 'boolean';
+  pedalStatus.textContent = state.pedal_connected ? '脚踏已连接' : '脚踏未连接';
 
-  appendForceSample(actualForce, Number.isFinite(rosTargetForce) ? rosTargetForce : currentForce);
-  drawCurve();
-  if (sessionUser) applyPermissions();
+  if (dataOnline) {
+    let label = '等待牵引';
+    if (tractionState === 9) {
+      if (traction.manual_handoff_status === 2 && state.fr5?.robot_mode === 1) label = '已切回手动，故障待恢复';
+      else {
+        label = REASON_LABELS[traction.fault_code] || '设备故障';
+        if (traction.manual_handoff_status === 1) label += ' · 等待安全切回手动';
+      }
+    }
+    else if (tractionState === 10) label = '已急停';
+    else if (!holdEnabled) label = '等待双踏板控制器';
+    else if (isTeaching()) label = stateMessage || '实体拖动示教';
+    else if (tractionState === 3 && holdDirection !== 0) label = '正在寻找牵引方向';
+    else if (holdDirection !== 0) label = holdDirection > 0 ? '正在加力' : '正在减力';
+    else if (!calibrated) label = '等待自动校准';
+    else if (!controllerReady) label = stateMessage || '等待控制器确认';
+    else if (/^(DIRECTION_SEARCH_|HOLD_(RECORD_UNAVAILABLE|FEEDBACK_LOST|INTENT_LOST|CONTROL_STALL|POSE_COMPENSATION_UNSUPPORTED|INPUT_TIMEOUT|PAGE_LINK_LOST|PEDAL_INTERRUPTED|PEDAL_DISCONNECTED|INPUT_CONFLICT)$)/
+      .test(traction.stop_reason || '')) {
+      label = simpleReason(traction.stop_reason);
+    }
+    currentWorkStatus = label;
+    $('workStatus').classList.toggle('running', holdDirection !== 0);
+  }
+  applyPermissions();
+}
+
+function loseFeedback() {
+  lastStateAt = -Infinity;
+  dataOnline = false;
+  renderTension();
+  $('pedalStatus').hidden = true;
+  stopLocalInput();
+  renderConnection();
+  applyPermissions();
 }
 
 function connectStateStream() {
   clearTimeout(reconnectHandle);
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  stateSocket = new WebSocket(`${protocol}//${location.host}/ws`);
-  stateSocket.onmessage = event => {
-    try {
-      handleState(JSON.parse(event.data));
-    } catch (error) {
-      console.error('状态数据解析失败', error);
+  pageId = globalThis.crypto?.randomUUID?.();
+  streamControl = null;
+  echoedChallenge = 0;
+  const page = pageId ? '&page_id=' + encodeURIComponent(pageId) : '';
+  const socket = new WebSocket(protocol + '//' + location.host + '/ws?history=0' + page);
+  stateSocket = socket;
+  socket.onmessage = event => {
+    if (socket === stateSocket) {
+      try { handleState(JSON.parse(event.data)); }
+      catch (_) { loseFeedback(); }
     }
   };
-  stateSocket.onclose = () => {
-    dataOnline = false;
-    $('armStatus').textContent = '通信中断';
-    $('armStatus').classList.add('offline');
-    if (sessionUser) applyPermissions();
+  socket.onclose = () => {
+    if (socket !== stateSocket) return;
+    loseFeedback();
     reconnectHandle = setTimeout(connectStateStream, 1000);
   };
 }
 
-setInterval(() => {
-  if (lastStateAt && Date.now() - lastStateAt > 1800) {
-    dataOnline = false;
-    $('armStatus').textContent = '通信中断';
-    $('armStatus').classList.add('offline');
-    $('workStatus').textContent = '设备未就绪';
-    if (sessionUser) applyPermissions();
+for (const [id, direction] of Object.entries(HOLD_BUTTONS)) {
+  const button = $(id);
+  button.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    try { button.setPointerCapture(event.pointerId); }
+    catch (_) { inputHold.stop(); return; }
+    inputHold.press('pointer:' + event.pointerId, direction);
+  });
+  button.addEventListener('lostpointercapture', event => inputHold.release('pointer:' + event.pointerId));
+  button.addEventListener('contextmenu', event => event.preventDefault());
+}
+for (const name of ['pointerup', 'pointercancel']) {
+  window.addEventListener(name, event => inputHold.release('pointer:' + event.pointerId), true);
+}
+window.addEventListener('keydown', event => {
+  if (!simulation) return;
+  if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+    inputHold.stop();
+    return;
   }
-}, 500);
+  if (event.code !== 'Digit1' && event.code !== 'Digit2') return;
+  if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+  event.preventDefault();
+  if (!event.repeat) inputHold.press('key:' + event.code, event.code === 'Digit1' ? 1 : -1);
+}, true);
+window.addEventListener('keyup', event => inputHold.release('key:' + event.code), true);
+window.addEventListener('blur', () => {
+  pageInterrupted = true;
+  stopLocalInput();
+  applyPermissions();
+});
+window.addEventListener('focus', () => {
+  pageInterrupted = false;
+  applyPermissions();
+  updatePresence();
+});
+window.addEventListener('pagehide', () => {
+  pageInterrupted = true;
+  stopLocalInput();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopLocalInput();
+  applyPermissions();
+  updatePresence();
+});
+window.addEventListener('pageshow', event => {
+  if (!event.persisted) return;
+  pageInterrupted = false;
+  updatePresence();
+});
 
-$('targetForceVal').addEventListener('input', event => queueSliderTarget(event.target.value));
-$('targetForceVal').addEventListener('change', event => queueSliderTarget(event.target.value, true));
 $('shutdownBtn').addEventListener('click', () => {
+  stopLocalInput();
   $('shutdownPrompt').textContent = '确认关闭工作站程序和机器人控制服务吗？';
   $('confirmShutdownBtn').disabled = false;
   $('confirmShutdownBtn').textContent = '确认关闭';
   $('shutdownModal').classList.remove('hidden');
+  applyPermissions();
 });
 $('cancelShutdownBtn').addEventListener('click', () => {
   $('shutdownModal').classList.add('hidden');
+  applyPermissions();
 });
 $('confirmShutdownBtn').addEventListener('click', shutdownProgram);
-$('startBtn').addEventListener('click', startTraction);
-$('stopBtn').addEventListener('click', () => finishTraction('已完成'));
 $('recoverBtn').addEventListener('click', recoverDevice);
-$('unloadBtn').addEventListener('click', unloadTraction);
+$('settingsBtn').addEventListener('click', async () => {
+  stopLocalInput();
+  $('settingsModal').classList.remove('hidden');
+  $('speedError').textContent = '';
+  $('saveSpeedBtn').disabled = true;
+  applyPermissions();
+  try {
+    const response = await fetch('/api/settings', { cache: 'no-store' });
+    if (!response.ok) throw new Error('无法读取加减力参数');
+    const settings = await response.json();
+    $('holdSpeed').value = settings.hold_speed_mm_s;
+    $('holdSlackForce').value = settings.hold_slack_force_n ?? '';
+    $('holdDirectionLockForce').value = settings.hold_direction_lock_force_n ?? '';
+    $('saveSpeedBtn').disabled = false;
+  } catch (error) {
+    $('speedError').textContent = simpleErrorMessage(error);
+  }
+});
+$('speedForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = $('saveSpeedBtn');
+  if (button.disabled || !['holdSpeed', 'holdSlackForce', 'holdDirectionLockForce']
+    .every(id => $(id).reportValidity())) return;
+  button.disabled = true;
+  $('speedError').textContent = '';
+  try {
+    const speed = Number($('holdSpeed').value);
+    const slack = Number($('holdSlackForce').value);
+    const lock = Number($('holdDirectionLockForce').value);
+    if (!(slack > 0 && lock > slack)) throw new Error('锁向阈值必须大于松绳阈值');
+    await postJson('/api/settings/hold-speed', {
+      hold_speed_mm_s: speed, hold_slack_force_n: slack, hold_direction_lock_force_n: lock
+    });
+    $('settingsModal').classList.add('hidden');
+    toast('加减力参数已保存');
+    applyPermissions();
+    updatePresence();
+  } catch (error) {
+    $('speedError').textContent = simpleErrorMessage(error);
+  } finally {
+    button.disabled = false;
+  }
+});
+$('prepareBtn').addEventListener('click', async () => {
+  if ($('prepareBtn').disabled) return;
+  calibrationPending = true;
+  stopLocalInput();
+  applyPermissions();
+  try {
+    await postJson('/api/traction/prepare');
+    toast('重新校准完成');
+  } catch (error) {
+    toast(simpleErrorMessage(error));
+  } finally {
+    calibrationPending = false;
+    applyPermissions();
+  }
+});
 $('recordsBtn').addEventListener('click', () => {
+  stopLocalInput();
   renderRecords();
   $('recordsModal').classList.remove('hidden');
-});
-$('settingsBtn').addEventListener('click', () => {
-  if (!sessionUser || !permissions[sessionUser.role].settings) {
-    return toast('当前角色无权修改参数');
-  }
-  $('settingTarget').value = currentForce;
-  $('settingTarget').max = tractionForceLimit;
-  $('settingForceLimit').value = tractionForceLimit;
-  $('settingsModal').classList.remove('hidden');
-});
-$('saveSettingsBtn').addEventListener('click', async () => {
-  const target = Number($('settingTarget').value);
-  const limit = Number($('settingForceLimit').value);
-  if (!Number.isSafeInteger(limit) || limit < TARGET_FORCE_MIN) {
-    return toast('目标力调节上限必须是大于等于1N的整数');
-  }
-  if (!Number.isInteger(target) || target < TARGET_FORCE_MIN || target > limit) {
-    return toast(`默认目标牵引力必须是1～${limit}N的整数`);
-  }
-  try {
-    await postJson('/api/settings', { traction_force_limit_n: limit });
-  } catch (error) {
-    return toast(simpleErrorMessage(error));
-  }
-  applyForceLimit(limit);
-  if (!(await changeTarget(target))) {
-    return;
-  }
-  $('settingsModal').classList.add('hidden');
-  toast('参数已保存');
+  applyPermissions();
+  void refreshHistory();
 });
 $('recordSearch').addEventListener('input', renderRecords);
 $('recordStatusFilter').addEventListener('change', renderRecords);
@@ -765,33 +637,22 @@ $('recordsBody').addEventListener('click', event => {
   if (button) exportSession(button.dataset.exportSession);
 });
 document.querySelectorAll('[data-close]').forEach(button => {
-  button.addEventListener('click', () => $(button.dataset.close).classList.add('hidden'));
+  button.addEventListener('click', () => {
+    $(button.dataset.close).classList.add('hidden');
+    applyPermissions();
+  });
 });
-window.addEventListener('resize', resizeCanvas);
 
-updateForceDisplay();
-loadSettings();
-renderRecords();
-refreshHistory();
-setInterval(refreshHistory, 2000);
-setTimeout(resizeCanvas, 0);
-connectStateStream();
-const callTraction = async path => {
-  try {
-    const result = await postJson(path);
-    const traction = result.snapshot && result.snapshot.traction;
-    if (traction) {
-      handleState(result.snapshot);
-    }
-    toast(ACTION_SUCCESS_MESSAGES[path] || '操作完成');
-    return result;
-  } catch (error) {
-    toast(simpleErrorMessage(error));
-    return null;
-  }
-};
-if ($('prepareBtn')) $('prepareBtn').addEventListener('click', () => callTraction('/api/traction/prepare'));
-$('enterModeBtn').addEventListener('click', () => enterMode(operationMode === 1 ? 2 : 1));
-$('enterDragBtn').addEventListener('click', () => enterMode(2));
-setInterval(() => { fetch('/api/traction/heartbeat', {method: 'POST', body: '{}'}).catch(() => {}); }, 500);
+setInterval(() => {
+  if ((dataOnline || !$('pedalStatus').hidden) && !freshState()) loseFeedback();
+  updatePresence();
+  applyPermissions();
+}, 100);
+setInterval(() => {
+  void fetch('/api/traction/heartbeat', { method: 'POST', body: '{}' }).catch(() => {});
+}, 500);
+setInterval(() => {
+  if (!$('recordsModal').classList.contains('hidden')) void refreshHistory();
+}, 2000);
 applyPermissions();
+connectStateStream();

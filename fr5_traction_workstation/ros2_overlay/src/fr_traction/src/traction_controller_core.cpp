@@ -178,6 +178,28 @@ ControllerOutput TractionControllerCore::update(
     result.valid = true;
     return result;
   }
+  if (mode == ControlMode::HOLD_JOG) {
+    Vec3 unit;
+    if (!normalize(direction, unit) || !finite(wrench) ||
+      !std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 0.25 ||
+      !std::isfinite(linear_speed_mps) || linear_speed_mps < 0.0)
+    {
+      reset();
+      return result;
+    }
+    result.valid = true;
+    if (linear_speed_mps == 0.0) {
+      reset();
+      return result;
+    }
+    // The manager already signed the direction. The sensed force is not
+    // used as a speed or position target after direction acquisition.
+    const double speed = std::min(linear_speed_mps, 0.050);
+    const Vec3 ramp = smooth_velocity(unit * speed, dt_s, true, 0.080, 1.0);
+    result.scalar_velocity_mps = std::clamp(dot(ramp, unit), 0.0, speed);
+    result.linear_velocity = unit * result.scalar_velocity_mps;
+    return result;
+  }
   if (mode == ControlMode::RELEASING) {
     // Direction correction is deliberately lateral-only. Axial force control
     // is reset and resumes after the new rope direction has settled. Preserve
@@ -246,17 +268,22 @@ ControllerOutput TractionControllerCore::update(
       reset();
       return result;
     }
-    if (force_n < 5.0) {
+    if (!std::isfinite(target_force_n) || target_force_n < 0.0) {
+      reset();
+      return result;
+    }
+    if (force_n <= target_force_n) {
       reset();
       result.valid = true;
       return result;
     }
     // Unload only in the opposite sense to POSITIONING's increasing-force
-    // direction. Approach a 4.5 N setpoint so the strict <5 N stop remains
-    // reachable rather than approaching 5 N asymptotically forever.
+    // direction. Aim below the stop threshold so it remains reachable rather
+    // than approaching the threshold asymptotically forever.
     const double speed_limit_mps = linear_speed_mps > 0.0 ?
       std::min(unloading_max_speed_mps_, linear_speed_mps) : unloading_max_speed_mps_;
-    const double speed_mps = std::min(speed_limit_mps, 0.004 * (force_n - 4.5));
+    const double speed_mps = std::min(
+      speed_limit_mps, 0.004 * (force_n - std::max(0.0, target_force_n - 0.5)));
     const Vec3 smoothed = smooth_velocity(unit * -speed_mps, dt_s);
     result.scalar_velocity_mps = std::clamp(
       dot(smoothed, unit), -speed_limit_mps, 0.0);

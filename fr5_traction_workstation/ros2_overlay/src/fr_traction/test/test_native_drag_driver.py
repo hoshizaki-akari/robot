@@ -809,6 +809,40 @@ def test_cartesian_start_never_opens_servo_when_enable_fails():
     assert sdk.servo_start_calls == 0
 
 
+@pytest.mark.parametrize("stop_code", [0, 14])
+def test_missing_cartesian_start_reply_cleans_up_possible_active_servo(stop_code):
+    sdk = OldSdk()
+    driver = fake_driver(sdk, [0.0] * 6)
+    fallback = []
+
+    def lost_start_reply():
+        assert driver._servo_cleanup_pending
+        raise TimeoutError("ServoMoveStart reply lost")
+
+    def stop_servo():
+        sdk.servo_end_calls += 1
+        return stop_code
+
+    sdk.ServoMoveStart = lost_start_reply
+    sdk.ServoMoveEnd = stop_servo
+    driver._disable_after_failed_servo_stop = lambda context: fallback.append(context)
+    request = SimpleNamespace(
+        activate_controllers=["cartesian_velocity_controller"], start_controllers=[],
+        deactivate_controllers=[], stop_controllers=[],
+    )
+    response = Fr5DirectDriver._on_switch(driver, request, SimpleNamespace(ok=True))
+    assert not response.ok
+    assert not driver._servo_enabled
+    if stop_code == 0:
+        assert sdk.servo_end_calls == 1
+        assert not driver._servo_cleanup_pending
+        assert fallback == []
+    else:
+        assert sdk.servo_end_calls == 2
+        assert driver._servo_cleanup_pending
+        assert fallback == ["unconfirmed ServoMoveStart"]
+
+
 def test_recovery_forces_manual_command_even_with_stale_manual_feedback():
     sdk = OldSdk()
     driver = fake_driver(sdk, [0.0] * 6)
@@ -874,6 +908,28 @@ def test_failed_servo_cleanup_keeps_emergency_latched():
     assert driver._hardware_emergency_latched
     assert driver._servo_cleanup_pending
     assert ("RobotEnable", (0,)) in commands
+    assert ("RobotEnable", (1,)) not in commands
+
+
+def test_recovery_stops_after_command_channel_timeout():
+    driver = fake_driver(OldSdk(), [0.0] * 6)
+    driver._servo_cleanup_pending = True
+    driver._hardware_emergency_latched = True
+    commands = []
+
+    def hardware_command(command, *args):
+        commands.append((command, args))
+        return None, "timed out"
+
+    driver._run_hardware_command = hardware_command
+    response = SimpleNamespace(success=False, message="")
+    Fr5DirectDriver._on_hardware_emergency_recover(driver, None, response)
+    assert not response.success
+    assert driver._hardware_emergency_latched
+    assert driver._servo_cleanup_pending
+    assert commands == [("ResetAllError", ())]
+    assert "20003" in response.message
+    assert "伺服停止仍未确认" in response.message
 
 
 def test_drag_start_selects_manual_mode_without_requiring_enable():

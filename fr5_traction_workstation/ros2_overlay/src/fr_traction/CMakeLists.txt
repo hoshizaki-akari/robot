@@ -23,6 +23,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TractionCommand.msg"
   "msg/PositionControlDiagnostics.msg"
   "msg/TractionStatus.msg"
+  "msg/PoseCompensatedWrench.msg"
+  "msg/TimedHoldIntent.msg"
   "msg/TractionRecordSummary.msg"
   "msg/TractionHistory.msg"
   "srv/SetTargetForce.srv"
@@ -68,6 +70,7 @@ install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS
   scripts/check_traction_runtime.py
   scripts/fr5_direct_driver_node.py
+  scripts/pose_wrench_compensation.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

@@ -290,7 +290,7 @@ private:
     }
     ++command_generation_;
     command_valid_ = source_fresh && message.header.frame_id == "base_link" &&
-      message.mode <= msg::TractionCommand::DIRECTION_SEARCH &&
+      message.mode <= msg::TractionCommand::HOLD_JOG &&
       message.direction_correction_mode <= msg::TractionCommand::DIRECTION_CORRECTION_ACTIVE &&
       std::isfinite(message.target_force_n) && message.target_force_n >= 0.0 &&
       std::isfinite(message.linear_speed_mps) && message.linear_speed_mps >= 0.0 &&
@@ -437,7 +437,7 @@ private:
       drag_force_filter_.update(latest_wrench_, dt_s) :
       force_filter_.update(latest_wrench_, dt_s);
     Vec3 controller_wrench = filtered_wrench;
-    if (mode == ControlMode::UNLOADING && norm(latest_wrench_) < 5.0) {
+    if (mode == ControlMode::UNLOADING && norm(latest_wrench_) <= command_.target_force_n) {
       // A falling force must stop unloading immediately, without waiting for
       // the normal low-pass filter to catch up with the unloaded rope.
       controller_wrench = latest_wrench_;
@@ -489,7 +489,7 @@ private:
     }
     if (mode == ControlMode::PRETENSION || mode == ControlMode::TRACTION ||
       mode == ControlMode::RELEASING || mode == ControlMode::POSITIONING ||
-      mode == ControlMode::UNLOADING)
+      mode == ControlMode::UNLOADING || mode == ControlMode::HOLD_JOG)
     {
       // The KWR75D's physically verified assisted-drag mapping means that an
       // increasing-tension move is +X, +Y and -Z in tool coordinates.  The

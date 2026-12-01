@@ -1,4 +1,4 @@
-"""Run the real page script against a small DOM, without a robot or web server."""
+"""Exercise the real page scripts against fake browser feedback."""
 
 import json
 import os
@@ -16,260 +16,463 @@ const assert = require('node:assert/strict');
 const elements = new Map();
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
-    value: '', disabled: false, textContent: '', innerHTML: '',
+    max: 100, value: '', disabled: false, hidden: id === 'pedalStatus', textContent: '', title: '', listeners: {},
+    attributes: {}, setAttribute(name, value) { this.attributes[name] = value; },
     classList: { values: new Set(), add(v) { this.values.add(v); },
       remove(v) { this.values.delete(v); },
+      contains(v) { return this.values.has(v); },
       toggle(v, enabled) { if (enabled) this.values.add(v); else this.values.delete(v); } },
-    style: {setProperty() {}}, addEventListener() {},
-    getBoundingClientRect: () => ({width: 500, height: 200}),
-    getContext: () => new Proxy({}, {get: () => () => {}}),
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+    setPointerCapture(id) { this.capturedPointer = id; },
+    reportValidity() { return true; }
   });
   return elements.get(id);
 }
-const modes = [2, 1, 3].map(mode => ({...element(`mode${mode}`), dataset: {mode: String(mode)}}));
-const calls = [];
-const arrows = [];
+const requestLog = [];
+const socketLog = [];
+const callbacks = new Map();
+let now = 1000, next = 0;
+function schedule(action, delay, repeat) {
+  const id = ++next;
+  callbacks.set(id, { action, delay, due: now + delay, repeat });
+  return id;
+}
+async function flush() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
+async function advance(ms) {
+  const end = now + ms;
+  while (true) {
+    const due = [...callbacks].filter(([, value]) => value.due <= end)
+      .sort((a, b) => a[1].due - b[1].due)[0];
+    if (!due) break;
+    const [id, timer] = due;
+    now = timer.due;
+    if (timer.repeat) timer.due += timer.delay;
+    else callbacks.delete(id);
+    timer.action();
+    await flush();
+  }
+  now = end;
+  await flush();
+}
 const sandbox = {
-  console, requestLog: calls, arrowLog: arrows, document: {getElementById: element, activeElement: null,
-    querySelectorAll: selector => selector === '.mode-state' ? modes : []},
-  window: {addEventListener() {}, updateTractionDirection: (...args) => arrows.push(args)},
-  location: {protocol: 'http:', host: 'localhost'},
-  sessionStorage: {getItem: () => null, setItem() {}, removeItem() {}},
-  WebSocket: class {},
-  setInterval() {return 1;}, setTimeout() {return 1;}, clearTimeout() {}, clearInterval() {},
-  fetch: async (url, options) => {
-    calls.push({url, options});
-    return {ok: true, json: async () => ({summaries: [], traction_force_limit_n: 100})};
+  console, assert, requestLog, socketLog, advance, flush, AbortController,
+  pauseTimers: () => callbacks.clear(),
+  Date: class extends Date { static now() { return now; } },
+  performance: { now: () => now },
+  document: { getElementById: element, hidden: false, hasFocus: () => true, listeners: {},
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+    querySelectorAll: () => [] },
+  window: { listeners: {}, addEventListener(name, handler) { this.listeners[name] = handler; } },
+  location: { protocol: 'http:', host: 'localhost' },
+  crypto: { randomUUID: () => '92a1728e-bafb-4514-af9d-07323dd347f4' },
+  WebSocket: class {
+    constructor(url) { this.url = url; this.readyState = 1; }
+    send(message) { socketLog.push(JSON.parse(message)); }
   },
+  setInterval: (action, delay) => schedule(action, delay, true),
+  setTimeout: (action, delay) => schedule(action, delay, false),
+  clearTimeout: id => callbacks.delete(id), clearInterval: id => callbacks.delete(id),
+  fetch: async (url, options) => {
+    requestLog.push({ url, options });
+    return { ok: true, json: async () => ({ success: true, summaries: [] }) };
+  }
 };
 vm.createContext(sandbox);
 vm.runInContext(SOURCE, sandbox);
-(async () => {
-  await vm.runInContext(TEST, sandbox);
-})().catch(error => {console.error(error); process.exitCode = 1;});
+vm.runInContext('(async () => { ' + TEST + '\n})()', sandbox).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
 """
+
+FIXTURE = r"""
+const ready = { hold_to_move: true, hold_direction: 0, hold_reverse_available: true,
+  calibrated: true, ready: true, state: 1 };
+function feedback(set = {}, page = {}) { handleState({
+  connected: true, ...page, traction: { ...ready, ...set } }); }
+async function readyFeedback(set = {}) { feedback(set); await flush(); }
+function pointer(id, button = 0) { return { pointerId: id, button, preventDefault() {} }; }
+function holdCalls() {
+  return requestLog.filter(call => call.url === '/api/traction/hold')
+    .map(call => JSON.parse(call.options.body));
+}
+function presenceCalls() {
+  return requestLog.filter(call => call.url === '/api/traction/pedal-presence')
+    .map(call => JSON.parse(call.options.body));
+}
+"""
+
+
+def run_node(test, script):
+    result = subprocess.run(
+        [NODE, "-"], input=script, text=True, capture_output=True, timeout=15, check=False
+    )
+    test.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+
+
+def run_page(test, javascript):
+    source = "\n".join(
+        (ROOT / "static" / file).read_text(encoding="utf-8")
+        for file in ("foot_pedal.js", "090105.js")
+    )
+    run_node(test, f"const SOURCE = {json.dumps(source)};\n"
+                   f"const TEST = {json.dumps(FIXTURE + javascript)};\n{HARNESS}")
 
 
 @unittest.skipUnless(NODE, "node is required for browser state tests; set NODE_BINARY")
 class UiBehaviorTest(unittest.TestCase):
-    def test_opens_in_local_mode_and_can_operate_without_login(self):
-        html = (ROOT / "static" / "090105.html").read_text(encoding="utf-8")
-        self.assertNotIn('id="loginModal"', html)
-        self.assertNotIn('id="logoutBtn"', html)
-        self.run_page(r"""
-          (async () => {
-            if (!sessionUser || sessionUser.role !== '本地操作')
-              throw Error('Page still requires a login session');
-            handleState({connected: true, traction: {
-              state: 1, operation_mode: 1, calibrated: true,
-              direction_available: true, direction_locked: false,
-              actual_force_n: 6, target_force_n: 10
-            }});
-            if ($('startBtn').disabled || $('settingsBtn').disabled)
-              throw Error('Local-mode controls are still blocked by login');
-            await startTraction();
-            const request = requestLog.find(call => call.url === '/api/traction/start');
-            if (!request || decodeURIComponent(request.options.headers['X-Operator']) !== '本机操作员')
-              throw Error('Local operator was not recorded');
-          })()
+    def test_pose_estimate_updates_rope_state_at_rest_and_during_motion(self):
+        run_page(self, r"""
+          const supported = {pose_compensation_enabled: true, pose_compensation_supported: true};
+          const estimate = {...supported, pose_compensation_supported: false};
+          feedback({...estimate, actual_force_n: 0.4}, {simulation: true});
+          assert.equal($('tensionState').textContent, '松弛');
+          assert.equal(canStart(1), true);
+          assert.equal($('forceCoverage').hidden, false);
+          feedback({...estimate, actual_force_n: 4.3, hold_direction: 1});
+          assert.equal($('tensionState').textContent, '张紧');
+          assert.equal($('actualForceVal').textContent, '4.3');
+          assert.match($('forceCoverage').textContent, /估算/);
+          feedback({...estimate, actual_force_n: 0.4});
+          assert.equal($('tensionState').textContent, '松弛');
+          assert.equal($('actualForceVal').textContent, '4.3');
+          feedback({...estimate, actual_force_n: 1.1});
+          assert.equal($('tensionState').textContent, '张紧');
+          await advance(400);
+          assert.equal($('tensionState').textContent, '—');
+          assert.equal($('forceCoverage').hidden, true);
+          feedback({...supported, actual_force_n: 0.4});
+          assert.equal($('tensionState').textContent, '松弛');
+          assert.equal($('forceCoverage').hidden, true);
         """)
 
-    def test_page_waits_for_late_robot_then_tracks_live_connection(self):
-        self.run_page(r"""
-          handleState({connected: false, traction: {state: 0, calibrated: false}});
-          if ($('workStatus').textContent !== '等待机械臂连接' ||
-              $('armStatus').textContent !== '等待机械臂连接')
-            throw Error('Robot cold boot is still presented as an immediate failure');
-          if (!$('startBtn').disabled || !$('unloadBtn').disabled)
-            throw Error('Offline page can command motion');
-          handleState({connected: true, traction: {
-            state: 1, operation_mode: 1, calibrated: true,
-            direction_available: true, direction_locked: false,
-            actual_force_n: 6, target_force_n: 10
-          }});
-          if ($('startBtn').disabled || $('armStatus').textContent !== '通信正常')
-            throw Error('Page did not accept later robot feedback');
-          handleState({connected: false, traction: {state: 1, calibrated: true}});
-          if ($('armStatus').textContent !== '机械臂连接中断' || !$('startBtn').disabled)
-            throw Error('A runtime disconnect was confused with first startup');
+    def test_pedal_status_is_independent_of_robot_connection_and_expires(self):
+        run_page(self, r"""
+          feedback({}, { connected: false, pedal_connected: true });
+          assert.equal($('pedalStatus').hidden, false);
+          assert.equal($('pedalStatus').textContent, '脚踏已连接');
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          await advance(400);
+          assert.equal($('pedalStatus').hidden, true);
+          feedback({}, { connected: false, pedal_connected: false });
+          assert.equal($('pedalStatus').hidden, false);
+          assert.equal($('pedalStatus').textContent, '脚踏未连接');
         """)
 
-    def test_state_indicators_and_three_contextual_action_slots(self):
-        self.run_page(r"""
-          dataOnline = true; calibrated = true; tractionState = 1;
-          operationMode = 2; applyPermissions();
-          if ($('startLabel').textContent !== '开始拖拽' || $('enterModeLabel').textContent !== '进入牵引')
-            throw Error('Drag actions are wrong');
-          if (!$('enterDragBtn').classList.values.has('slot-hidden'))
-            throw Error('Unload-only enter-drag action is visible during drag');
-          operationMode = 1; tractionState = 6; directionLocked = true; applyPermissions();
-          if ($('stopLabel').textContent !== '结束牵引' || $('enterModeLabel').textContent !== '进入拖拽' ||
-              $('enterModeBtn').disabled) throw Error('Traction cannot switch through its stop transition');
-          operationMode = 3; tractionState = 7; applyPermissions();
-          if ($('enterDragBtn').classList.values.has('slot-hidden') ||
-              !$('startBtn').classList.values.has('slot-hidden') ||
-              !$('stopBtn').classList.values.has('slot-hidden') ||
-              $('enterModeLabel').textContent !== '进入牵引')
-            throw Error('Unload actions are wrong');
-          if (!document.querySelectorAll('.mode-state').find(mode => mode.dataset.mode === '3')
-              .classList.values.has('active')) throw Error('Unload state is not indicated');
+    def test_controls_wait_for_new_ready_telemetry(self):
+        run_page(self, r"""
+          assert.equal(sessionUser.role, '本地操作');
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          feedback({ hold_to_move: false });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          feedback({ ready: false });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          await readyFeedback();
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal($('workStatus').textContent, '等待牵引');
+          feedback({}, { connected: false });
+          assert.equal($('workStatus').textContent, '机械臂连接中断');
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
         """)
 
-    def test_entering_another_state_never_starts_or_recalibrates(self):
-        self.run_page(r"""
-          (async () => {
-            dataOnline = true; calibrated = true; operationMode = 2; tractionState = 11;
-            await enterMode(1);
-            const commands = requestLog.filter(call => call.options?.method === 'POST');
-            if (commands.map(call => call.url).join(',') !== '/api/traction/enter-mode')
-              throw Error('Entering another state started motion or reset calibration');
-            if (modeSwitchPending) throw Error('State switching lock was not released');
-          })()
+    def test_actual_force_and_bar_update_only_during_motion(self):
+        run_page(self, r"""
+          $('actualForceVal').textContent = '0.0';
+          await readyFeedback({ actual_force_n: 8.0, hold_reverse_available: false });
+          assert.equal($('actualForceVal').textContent, '0.0');
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'true');
+          feedback({ hold_direction: 1, state: 3, actual_force_n: 1.05 });
+          assert.equal($('workStatus').textContent, '正在寻找牵引方向');
+          assert.equal($('actualForceVal').textContent, '1.1');
+          feedback({ hold_direction: 1, state: 6, actual_force_n: 105.5 });
+          assert.equal($('actualForceVal').textContent, '105.5');
+          assert.equal($('actualForceBar').value, 100);
+          feedback({ actual_force_n: 4 });
+          assert.equal($('workStatus').textContent, '等待牵引');
+          assert.equal($('actualForceVal').textContent, '105.5');
+          assert.equal($('actualForceBar').value, 100);
         """)
 
-    def test_fault_recovery_is_separate_and_never_starts_or_recalibrates(self):
-        self.run_page(r"""
-          (async () => {
-            dataOnline = true; calibrated = true; tractionState = 1; applyPermissions();
-            if (!$('recoverBtn').classList.values.has('slot-hidden'))
-              throw Error('Manual recovery is exposed outside a fault');
-            tractionState = 9; applyPermissions();
-            if ($('recoverBtn').classList.values.has('slot-hidden') || $('recoverBtn').disabled)
-              throw Error('Manual recovery is missing for a hardware fault');
-            await recoverDevice();
-            const commands = requestLog.filter(call => call.options?.method === 'POST');
-            if (commands.map(call => call.url).join(',') !== '/api/traction/emergency-recover')
-              throw Error('Recovery also stopped, started or recalibrated the robot');
-            if (recoveryPending) throw Error('Recovery lock was not released');
-          })()
+    def test_button_renews_only_while_pressed_and_releases_outside(self):
+        run_page(self, r"""
+          await readyFeedback();
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          assert.equal($('increaseBtn').capturedPointer, 1);
+          await advance(100);
+          assert.equal(holdCalls().length, 2);
+          const [start, renewal] = holdCalls();
+          assert.equal(start.action, 'start');
+          assert.equal(start.direction, 1);
+          assert.equal(start.page_id, pageId);
+          assert.equal(renewal.action, 'keepalive');
+          assert.equal(renewal.press_id, start.press_id);
+          assert.equal(renewal.sent_at_ms - start.sent_at_ms, 100);
+          window.listeners.pointerup(pointer(1));
+          await advance(120);
+          const stop = holdCalls().at(-1);
+          assert.equal(stop.action, 'stop');
+          assert.equal(stop.direction, 0);
+          assert.equal(stop.press_id, start.press_id);
+          assert.equal(holdCalls().length, 3);
         """)
 
-    def run_page(self, assertions):
-        source = (ROOT / "static" / "090105.js").read_text(encoding="utf-8")
-        script = (
-            "const SOURCE = " + json.dumps(source) + ";\n"
-            "const TEST = " + json.dumps(assertions) + ";\n" + HARNESS
-        )
-        result = subprocess.run(
-            [NODE, "-"], input=script, text=True, capture_output=True, timeout=20, check=False
-        )
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-
-    def test_start_without_direction_uses_manager_search_without_recalibrating(self):
-        self.run_page(r"""
-          (async () => {
-            sessionUser = {name: '医生', role: '医生'};
-            operationMode = 1; tractionState = 2; dataOnline = true; calibrated = true;
-            directionAvailable = false;
-            applyPermissions();
-            if ($('startBtn').disabled) throw Error('No-direction start was blocked');
-            await startTraction();
-            if (!pendingStart) throw Error('Must await real control state');
-            const commands = requestLog.filter(call => call.options?.method === 'POST');
-            if (commands.map(call => call.url).join(',') !== '/api/traction/target,/api/traction/start')
-              throw Error('Start recalibrated or invoked a direction confirmation');
-          })()
+    def test_idle_after_forward_motion_allows_reverse_on_new_press(self):
+        run_page(self, r"""
+          await readyFeedback();
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          await flush();
+          feedback({ hold_direction: 1, state: 6 });
+          window.listeners.pointerup(pointer(1));
+          feedback();
+          assert.equal($('workStatus').textContent, '等待牵引');
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          $('decreaseBtn').listeners.pointerdown(pointer(2));
+          assert.equal(holdCalls().at(-1).action, 'start');
+          assert.equal(holdCalls().at(-1).direction, -1);
         """)
 
-    def test_search_hold_and_unload_button_permissions(self):
-        self.run_page(r"""
-          sessionUser = {name: '医生', role: '医生'};
-          dataOnline = true; calibrated = true; operationMode = 1;
-          tractionState = 3; actualForce = 8; directionAvailable = true;
-          applyPermissions();
-          if (!$('prepareBtn').disabled || !$('unloadBtn').disabled || $('stopBtn').disabled)
-            throw Error('Search must allow stopping and block calibration/unload');
-          tractionState = 5; directionLocked = true;
-          applyPermissions();
-          if (!$('prepareBtn').disabled || $('stopBtn').disabled || !$('startBtn').disabled)
-            throw Error('Activation handoff must remain a locked active run');
-          tractionState = 12; directionLocked = true;
-          applyPermissions();
-          if (!$('prepareBtn').disabled || $('targetForceVal').disabled || $('unloadBtn').disabled)
-            throw Error('Hold must allow target adjustment/unload and block calibration');
-          actualForce = 4.99; applyPermissions();
-          if (!$('unloadBtn').disabled) throw Error('Below-five-newton unload accepted');
-          actualForce = 5; directionAvailable = false; applyPermissions();
-          if (!$('unloadBtn').disabled) throw Error('Missing-direction unload accepted');
-          directionAvailable = true; tractionState = 7; operationMode = 3; applyPermissions();
-          if (!$('unloadBtn').disabled || $('enterDragBtn').disabled || $('enterModeBtn').disabled ||
-              !$('stopBtn').classList.values.has('slot-hidden'))
-            throw Error('Active unload must allow entering another state and block duplicate unload');
+    def test_stale_or_disconnected_feedback_stops_without_rearming(self):
+        run_page(self, r"""
+          await readyFeedback();
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          await advance(400);
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          const count = holdCalls().length;
+          feedback();
+          await advance(200);
+          assert.equal(holdCalls().length, count);
+          window.listeners.pointerup(pointer(1));
+          $('increaseBtn').listeners.pointerdown(pointer(2));
+          assert.equal(holdCalls().at(-1).action, 'start');
+          stateSocket.onclose();
+          assert.equal(holdCalls().at(-1).action, 'stop');
         """)
 
-    def test_end_keeps_calibration_and_allows_the_next_run_immediately(self):
-        self.run_page(r"""
-          (async () => {
-            sessionUser = {name: '医生', role: '医生'};
-            handleState({connected: true, traction: {
-              state: 6, operation_mode: 1, calibrated: true,
-              direction_available: true, direction_locked: true,
-              actual_force_n: 20, target_force_n: 20, locked_direction_base: [1, 0, 0]
-            }});
-            await finishTraction();
-            handleState({connected: true, traction: {
-              state: 1, operation_mode: 1, calibrated: true,
-              direction_available: true, direction_locked: false,
-              actual_force_n: 20, target_force_n: 20, locked_direction_base: [1, 0, 0]
-            }});
-            if (activeRecord || !calibrated || directionLocked)
-              throw Error('Normal end lost calibration or kept the run active');
-            if ($('startBtn').disabled || $('targetForceVal').disabled || $('prepareBtn').disabled)
-              throw Error('Ready controls require another calibration after end');
-            if (!$('stopBtn').classList.values.has('slot-hidden'))
-              throw Error('End did not restore the start action');
-            await startTraction();
-            const commands = requestLog.filter(call => call.options?.method === 'POST');
-            if (commands.map(call => call.url).join(',') !==
-                '/api/traction/stop,/api/traction/target,/api/traction/start')
-              throw Error('The second run unexpectedly recalibrated');
-          })()
+    def test_focus_and_modal_presence_are_revoked_in_order(self):
+        run_page(self, r"""
+          feedback();
+          await flush();
+          assert.equal(presenceCalls().at(-1).visible, true);
+          const old = presenceCalls().at(-1);
+          $('decreaseBtn').listeners.pointerdown(pointer(1));
+          window.listeners.blur();
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          const off = presenceCalls().at(-1);
+          assert.equal(off.visible, false);
+          assert.equal(off.sequence, old.sequence + 1);
+          assert.equal(off.page_id, old.page_id);
+          assert.equal(requestLog.at(-1).options.keepalive, true);
+          assert.equal($('workStatus').textContent, '请返回工作站页面');
+          document.hidden = true;
+          document.listeners.visibilitychange();
+          document.hidden = false;
+          document.listeners.visibilitychange();
+          await flush();
+          assert.equal(presenceCalls().at(-1).visible, false);
+          window.listeners.focus();
+          await advance(100);
+          assert.equal(presenceCalls().at(-1).visible, true);
+          assert.equal(holdCalls().length, 2);
+          $('recordsBtn').listeners.click();
+          assert.equal(presenceCalls().at(-1).visible, false);
         """)
 
-    def test_active_traction_can_unload_and_return_to_ready_without_calibration(self):
-        self.run_page(r"""
-          (async () => {
-            sessionUser = {name: '医生', role: '医生'};
-            handleState({connected: true, traction: {
-              state: 6, operation_mode: 1, calibrated: true,
-              direction_available: true, direction_locked: true,
-              actual_force_n: 50, target_force_n: 50, locked_direction_base: [1, 0, 0]
-            }});
-            await unloadTraction();
-            const commands = requestLog.filter(call => call.options?.method === 'POST');
-            if (commands.map(call => call.url).join(',') !== '/api/traction/unload')
-              throw Error('One-click unload was not sent directly to manager');
-            handleState({connected: true, traction: {
-              state: 7, operation_mode: 3, calibrated: true,
-              direction_available: true, direction_locked: true,
-              actual_force_n: 20, target_force_n: 50
-            }});
-            handleState({connected: true, traction: {
-              state: 1, operation_mode: 3, calibrated: true,
-              direction_available: true, direction_locked: false,
-              actual_force_n: 4, target_force_n: 50
-            }});
-            if (activeRecord || !calibrated || directionLocked)
-              throw Error('Unload completion lost calibration or kept the run active');
-          })()
+    def test_teach_exit_keeps_page_lease_and_accepts_a_new_press_when_ready(self):
+        run_page(self, r"""
+          await readyFeedback();
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          feedback({ ready: false, message: '实体拖动示教中' });
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          for (let i = 0; i < 5; i++) {
+            await advance(100);
+            feedback({ ready: false, message: '等待示教退出后的静止反馈' });
+            assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          }
+          assert.ok(presenceCalls().length > 3);
+          assert.ok(presenceCalls().every(call => call.visible));
+          feedback({ hold_reverse_available: false });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'true');
+          assert.equal(holdCalls().length, 2);
+          window.listeners.pointerup(pointer(1));
+          $('increaseBtn').listeners.pointerdown(pointer(2));
+          assert.equal(holdCalls().at(-1).action, 'start');
         """)
 
-    def test_force_range_can_exceed_100_and_active_arrow_remains_locked(self):
-        self.run_page(r"""
-          sessionUser = {name: '医生', role: '医生'};
-          applyForceLimit(160);
-          if (tractionForceLimit !== 160 || Number($('targetForceVal').max) !== 160)
-            throw Error('100 N target cap still active');
-          handleState({connected: true, traction: {
-            state: 6, operation_mode: 1, calibrated: true,
-            direction_available: true, direction_locked: true,
-            actual_force_n: 155, target_force_n: 140,
-            locked_direction_base: [1, 0, 0], force_direction_base: [0, 1, 0]
-          }});
-          if ($('directionState').textContent !== '方向已锁定') throw Error('Not locked');
-          if (tractionState !== 6 || actualForce !== 155) throw Error('Local force fault introduced');
-          if (JSON.stringify(arrowLog.at(-1)) !== '[[1,0,0]]')
-            throw Error('Live force rotated the locked direction arrow');
+    def test_control_stall_keeps_motion_blocked_until_fresh_ready_feedback(self):
+        run_page(self, r"""
+          await readyFeedback();
+          $('decreaseBtn').listeners.pointerdown(pointer(1));
+          feedback({ ready: false, state: 7, hold_direction: -1 });
+          for (let i = 0; i < 6; i++) {
+            feedback({}, { connected: false });
+            await advance(100);
+            assert.equal($('decreaseBtn').attributes['aria-disabled'], 'true');
+          }
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          assert.ok(presenceCalls().every(call => call.visible));
+          feedback({ ready: false, stop_reason: 'HOLD_CONTROL_STALL', message: '正在确认伺服停止' });
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'true');
+          feedback({ stop_reason: 'HOLD_CONTROL_STALL' });
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal(holdCalls().length, 2);
+          window.listeners.pointerup(pointer(1));
+          $('decreaseBtn').listeners.pointerdown(pointer(2));
+          assert.equal(holdCalls().at(-1).direction, -1);
+        """)
+
+    def test_ready_page_renews_from_feedback_even_if_focus_probe_is_false(self):
+        run_page(self, r"""
+          document.hasFocus = () => false;
+          feedback();
+          assert.equal($('workStatus').textContent, '正在确认操作页面');
+          await flush();
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal($('workStatus').textContent, '等待牵引');
+          pauseTimers();
+          await advance(50);
+          const requests = presenceCalls().length;
+          feedback();
+          assert.equal(presenceCalls().length, requests);
+          await advance(100);
+          feedback();
+          await flush();
+          assert.equal(presenceCalls().length, requests + 1);
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'false');
+        """)
+
+    def test_digit_inputs_are_only_bound_in_preview(self):
+        run_page(self, r"""
+          const key = { code: 'Digit1', repeat: false, preventDefault() {} };
+          await readyFeedback();
+          window.listeners.keydown(key);
+          assert.equal(holdCalls().length, 0);
+          const acknowledged = presenceCalls().length;
+          feedback({}, { simulation: true });
+          window.listeners.keydown(key);
+          window.listeners.keydown({ ...key, repeat: true });
+          assert.equal(holdCalls().length, 1);
+          window.listeners.keyup(key);
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          await advance(100);
+          assert.equal(presenceCalls().length, acknowledged);
+        """)
+
+    def test_calibration_and_recovery_leave_movement_to_new_press(self):
+        run_page(self, r"""
+          await readyFeedback();
+          await $('prepareBtn').listeners.click();
+          assert.equal(requestLog.at(-1).url, '/api/traction/prepare');
+          feedback({ state: 9, ready: false });
+          assert.equal($('recoverBtn').classList.values.has('slot-hidden'), false);
+          await $('recoverBtn').listeners.click();
+          assert.equal(requestLog.at(-1).url, '/api/traction/emergency-recover');
+          assert.equal(holdCalls().length, 0);
+        """)
+
+    def test_start_waits_for_presence_and_recovers_after_a_missing_reply(self):
+        run_page(self, r"""
+          const send = fetch;
+          let dropped = false;
+          globalThis.fetch = (url, options) => {
+            if (url === '/api/traction/pedal-presence' && !dropped) {
+              dropped = true;
+              return new Promise((_, reject) => options.signal.addEventListener('abort',
+                () => reject(new Error('request deadline')), { once: true }));
+            }
+            return send(url, options);
+          };
+          feedback();
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          assert.equal(holdCalls().length, 0);
+          await advance(220);
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal(holdCalls().length, 0);
+          window.listeners.pointerup(pointer(1));
+          $('increaseBtn').listeners.pointerdown(pointer(2));
+          assert.equal(holdCalls().at(-1).action, 'start');
+        """)
+
+    def test_stream_control_stays_available_without_http_renewals(self):
+        run_page(self, r"""
+          assert.ok(stateSocket.url.includes('page_id='));
+          feedback({}, { input_control: { challenge: 1, epoch: 0 } });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          assert.equal(socketLog.at(-1).visible, true);
+          for (let challenge = 2; challenge <= 12; challenge++) {
+            feedback({}, { input_control: { challenge, epoch: 1 } });
+            await advance(100);
+            assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+            assert.equal($('workStatus').textContent, '等待牵引');
+          }
+          assert.equal(presenceCalls().length, 0);
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          assert.equal(holdCalls().at(-1).stream_challenge, 12);
+          window.listeners.blur();
+          assert.equal(socketLog.at(-1).visible, false);
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          window.listeners.focus();
+          feedback({}, { input_control: { challenge: 13, epoch: 1 } });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
+          feedback({}, { input_control: { challenge: 14, epoch: 2 } });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal(holdCalls().length, 2);
+        """)
+
+    def test_completed_search_renewal_is_quiet_and_new_press_works(self):
+        run_page(self, r"""
+          const send = fetch;
+          globalThis.fetch = (url, options) => {
+            if (url === '/api/traction/hold' && JSON.parse(options.body).action === 'keepalive') {
+              requestLog.push({url, options});
+              return Promise.resolve({ok: true, json: async () => ({success: true, holding: false})});
+            }
+            return send(url, options);
+          };
+          await readyFeedback();
+          $('increaseBtn').listeners.pointerdown(pointer(1));
+          await flush();
+          await advance(100);
+          assert.equal(holdCalls().at(-1).action, 'stop');
+          assert.equal($('toast').classList.contains('show'), false);
+          window.listeners.pointerup(pointer(1));
+          feedback({ stop_reason: 'DIRECTION_SEARCH_NO_FORCE' });
+          $('increaseBtn').listeners.pointerdown(pointer(2));
+          assert.equal(holdCalls().at(-1).action, 'start');
+        """)
+
+    def test_settings_modal_loads_and_saves_speed_and_thresholds(self):
+        run_page(self, r"""
+          const send = fetch;
+          globalThis.fetch = (url, options) => url === '/api/settings'
+            ? Promise.resolve({ok: true, json: async () => ({
+                hold_speed_mm_s: 25, hold_slack_force_n: 5, hold_direction_lock_force_n: 8
+              })})
+            : send(url, options);
+          await $('settingsBtn').listeners.click();
+          assert.equal($('holdSpeed').value, 25);
+          $('holdSpeed').value = '17.5';
+          await $('speedForm').listeners.submit({preventDefault() {}});
+          const saved = requestLog.find(call => call.url === '/api/settings/hold-speed');
+          assert.deepEqual(JSON.parse(saved.options.body), {
+            hold_speed_mm_s: 17.5, hold_slack_force_n: 5, hold_direction_lock_force_n: 8
+          });
+          assert.equal($('settingsModal').classList.contains('hidden'), true);
+        """)
+
+    def test_history_is_loaded_only_when_opened(self):
+        run_page(self, r"""
+          $('recordsModal').classList.add('hidden');
+          const calls = () => requestLog.filter(call => call.url === '/api/traction/history');
+          await advance(2100);
+          assert.equal(calls().length, 0);
+          $('recordsBtn').listeners.click();
+          await flush();
+          assert.equal(calls().length, 1);
+          assert.ok(stateSocket);
         """)
 
 

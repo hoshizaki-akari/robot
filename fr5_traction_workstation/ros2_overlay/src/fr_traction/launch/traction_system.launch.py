@@ -20,6 +20,7 @@ def generate_launch_description():
     urdf_file = os.path.join(fairino_share, "config", "fairino5_v6_robot.urdf.xacro")
     initial_positions_file = os.path.join(fairino_share, "config", "initial_positions.yaml")
     traction_yaml = os.path.join(traction_share, "config", "traction_params.yaml")
+    pose_wrench_profile = os.path.join(traction_share, "config", "fr5_slack_pose_compensation.json")
     rviz_config = os.path.join(fairino_share, "launch", "moveit.rviz")
 
     robot_ip = LaunchConfiguration("robot_ip")
@@ -61,6 +62,9 @@ def generate_launch_description():
         parameters=[{
             "robot_ip": robot_ip,
             "sdk_python_path": sdk_python_path,
+            "hold_to_move": True,
+            "local_timed_hold_intent": True,
+            "pose_wrench_profile": pose_wrench_profile,
             # Sample the FR5 realtime packet stream at the same cadence used
             # by the drag controller and Cartesian command output.
             "update_rate_hz": 100.0,
@@ -109,7 +113,14 @@ def generate_launch_description():
         name="traction_manager",
         output="screen",
         parameters=[
-            traction_yaml, {"data_directory": data_directory, "use_sim_time": use_sim_time}
+            traction_yaml, {
+                "data_directory": data_directory,
+                "use_sim_time": use_sim_time,
+                "hold_to_move": True,
+                "local_timed_hold_intent": True,
+                "pose_compensation_enabled": True,
+                "wrench_topic": "/controller_manager/pose_compensated_wrench",
+            }
         ],
     )
     controller = Node(

@@ -6,44 +6,31 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UiContractTest(unittest.TestCase):
-    def test_page_exposes_current_modes_and_compact_calibration(self):
+    def test_page_exposes_only_the_two_hold_buttons(self):
         page = (ROOT / "static" / "090105.html").read_text(encoding="utf-8")
-        mode_ids = re.findall(r'class="mode-state[^\"]*" data-mode="([0-9]+)"', page)
-        self.assertEqual(["2", "1", "3"], mode_ids)
-        for label in ("拖拽", "牵引", "卸力", "重新校准"):
+        action_ids = re.findall(r'class="action-btn[^"]*" id="([^"]+)"', page)
+        self.assertEqual(["increaseBtn", "decreaseBtn"], action_ids)
+        for label in ("加力", "减力", "重新校准", "恢复设备", "参数设置", "加减力速度（mm/s）"):
             self.assertIn(label, page)
-        for removed in ("恒力牵引", "位置牵引", "方向确定", "回零", "设置当前位置为零位"):
+        for removed in ("id=\"targetForceVal\"", "id=\"forceCanvas\"",
+                        "id=\"emergencyBtn\"", "id=\"startBtn\"", "id=\"stopBtn\"", "data-mode="):
             self.assertNotIn(removed, page)
-        self.assertIn('class="nav-btn" id="prepareBtn"', page)
-        self.assertEqual(page.count('id="prepareBtn"'), 1)
-        self.assertEqual(page.count('class="action-slot"'), 3)
-        action_ids = re.findall(r'class="action-btn[^\"]*" id="([^\"]+)"', page)
-        self.assertEqual(["enterDragBtn", "startBtn", "stopBtn", "enterModeBtn", "unloadBtn"], action_ids)
-        self.assertNotIn('id="emergencyBtn"', page)
-        self.assertNotRegex(page, r'<button[^>]+data-mode=')
-        self.assertIn('id="recoverBtn"', page)
-        self.assertIn('id="settingForceLimit" type="number" min="1" step="1"', page)
-        self.assertIn('id="targetForceVal" type="range"', page)
+        self.assertIn('<progress class="force-bar" id="actualForceBar"', page)
+        self.assertIn('id="actualForceVal">0.0', page)
         self.assertIn("robotViewer", page)
-        self.assertIn("forceCanvas", page)
         self.assertRegex(page, r'/assets/090105\.js\?v=[^"\s]+')
 
-    def test_real_services_history_and_shutdown_remain(self):
+    def test_new_hold_and_preserved_services(self):
         script = (ROOT / "static" / "090105.js").read_text(encoding="utf-8")
         page = (ROOT / "static" / "090105.html").read_text(encoding="utf-8")
-        for endpoint in ("unload", "prepare", "start", "stop", "emergency-recover", "enter-mode"):
+        for endpoint in ("hold", "pedal-presence", "prepare", "emergency-recover"):
             self.assertIn(f"/api/traction/{endpoint}", script)
-        for removed in ("/api/traction/return-zero", "/api/traction/set-zero", "calibrateBtn"):
-            self.assertNotIn(removed, script)
-        self.assertNotIn("/api/traction/emergency-stop", script)
-        self.assertNotIn("emergencyBtn", script)
+        for removed in ("unload", "start", "stop", "enter-mode", "target", "return-zero",
+                        "set-zero", "emergency-stop"):
+            self.assertNotRegex(script, rf"/api/traction/{removed}['\"]")
         self.assertIn("/api/traction/export/session/", script)
         self.assertIn("/api/system/shutdown", script)
-        self.assertIn("FORCE_HISTORY_WINDOW_MS = 60000", script)
-        self.assertIn("context.setLineDash([9, 7])", script)
         self.assertIn("导出全部摘要", page)
-        self.assertNotIn("Math.random()", script)
-        self.assertNotIn("platform_b/", page)
 
     def test_dynamic_base_to_tool_rotation_uses_live_tcp_orientation(self):
         tool_to_base = (

@@ -8,6 +8,28 @@
 namespace fr_traction
 {
 
+TEST(TractionControllerCore, HeldJogUsesSignedPositionVelocityIndependentOfForce)
+{
+  TractionControllerCore core(10.0, 80.0, 0.15, 0.020, 0.02);
+  for (const double sign : {1.0, -1.0}) {
+    ControllerOutput output;
+    for (int step = 0; step < 100; ++step) {
+      output = core.update(
+        ControlMode::HOLD_JOG, {sign, 0.0, 0.0}, 0.0,
+        {static_cast<double>(step), -10.0, 0.0}, 0.01, {}, 0.050);
+      ASSERT_TRUE(output.valid);
+      EXPECT_GE(sign * output.linear_velocity.x, 0.0);
+      EXPECT_LE(sign * output.linear_velocity.x, 0.050);
+      EXPECT_DOUBLE_EQ(output.linear_velocity.y, 0.0);
+      EXPECT_DOUBLE_EQ(output.linear_velocity.z, 0.0);
+    }
+    EXPECT_NEAR(output.linear_velocity.x, sign * 0.050, 1e-12);
+    output = core.update(ControlMode::DISABLED, {}, 0.0, {}, 0.01);
+    EXPECT_TRUE(output.valid);
+    EXPECT_DOUBLE_EQ(norm(output.linear_velocity), 0.0);
+  }
+}
+
 TEST(TractionControllerCore, ProducesOnlyLockedAxisVelocity)
 {
   TractionControllerCore core(10.0, 80.0, 0.5, 0.005, 0.02);
@@ -288,7 +310,7 @@ TEST(TractionControllerCore, UnloadingUsesTotalTensionAndNeverPulls)
   // means the rope is loaded, and a mode change must remove prior pulling.
   for (int step = 0; step < 100; ++step) {
     output = core.update(
-      ControlMode::UNLOADING, direction, 0.0, {20.0, 0.0, 0.0}, 0.01);
+      ControlMode::UNLOADING, direction, 1.0, {20.0, 0.0, 0.0}, 0.01);
     ASSERT_TRUE(output.valid);
     EXPECT_LE(output.scalar_velocity_mps, 0.0);
     EXPECT_GE(output.scalar_velocity_mps, -0.020);
@@ -298,34 +320,34 @@ TEST(TractionControllerCore, UnloadingUsesTotalTensionAndNeverPulls)
   EXPECT_NEAR(output.scalar_velocity_mps, -0.020, 1e-12);
 
   output = core.update(
-    ControlMode::UNLOADING, direction, 0.0, {0.0, 0.0, 4.99}, 0.01);
+    ControlMode::UNLOADING, direction, 1.0, {0.0, 0.0, 1.0}, 0.01);
   EXPECT_TRUE(output.valid);
   EXPECT_DOUBLE_EQ(norm(output.linear_velocity), 0.0);
 }
 
-TEST(TractionControllerCore, UnloadingSlowsNearFiveNewtonsAndReachesStrictStop)
+TEST(TractionControllerCore, UnloadingSlowsNearOneNewtonAndReachesStop)
 {
   TractionControllerCore core(10.0, 80.0, 0.15, 0.020, 0.02);
   double force_n = 30.0;
   bool stopped = false;
   for (int step = 0; step < 1500; ++step) {
     const auto output = core.update(
-      ControlMode::UNLOADING, {1.0, 0.0, 0.0}, 0.0, {force_n, 0.0, 0.0}, 0.01);
+      ControlMode::UNLOADING, {1.0, 0.0, 0.0}, 1.0, {force_n, 0.0, 0.0}, 0.01);
     ASSERT_TRUE(output.valid);
     EXPECT_LE(output.scalar_velocity_mps, 0.0);
     EXPECT_GE(output.scalar_velocity_mps, -0.020);
-    if (force_n < 5.0) {
+    if (force_n <= 1.0) {
       EXPECT_DOUBLE_EQ(output.scalar_velocity_mps, 0.0);
       stopped = true;
       break;
     }
-    if (force_n < 6.0) {
+    if (force_n < 2.0) {
       EXPECT_LT(std::abs(output.scalar_velocity_mps), 0.010);
     }
     force_n += 300.0 * output.scalar_velocity_mps * 0.01;
   }
   EXPECT_TRUE(stopped);
-  EXPECT_LT(force_n, 5.0);
+  EXPECT_LE(force_n, 1.0);
 }
 
 TEST(TractionControllerCore, UnloadingHonorsALowerConfiguredSpeed)
@@ -334,7 +356,7 @@ TEST(TractionControllerCore, UnloadingHonorsALowerConfiguredSpeed)
   ControllerOutput output;
   for (int step = 0; step < 100; ++step) {
     output = core.update(
-      ControlMode::UNLOADING, {1.0, 0.0, 0.0}, 0.0, {40.0, 0.0, 0.0},
+      ControlMode::UNLOADING, {1.0, 0.0, 0.0}, 1.0, {40.0, 0.0, 0.0},
       0.01, {}, 0.004);
     ASSERT_TRUE(output.valid);
     EXPECT_GE(output.scalar_velocity_mps, -0.004);

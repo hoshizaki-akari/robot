@@ -21,41 +21,85 @@ fi
 source "$VENV_DIR/bin/activate"
 WORKSTATION_PORT="${WORKSTATION_PORT:-8081}"
 
-collect_port_pids() {
-  fuser -n tcp "$WORKSTATION_PORT" 2>/dev/null |
-    tr ' ' '\n' |
-    grep -E '^[0-9]+$' || true
-}
+# Test the same IPv4 bind as Uvicorn before initializing the ROS bridge.
+# The original listener can be an active workstation or an unrelated app.
+if [[ ! "$WORKSTATION_PORT" =~ ^[0-9]{1,5}$ ]] ||
+   (( 10#$WORKSTATION_PORT < 1 || 10#$WORKSTATION_PORT > 65535 )); then
+  echo "WORKSTATION_PORT 须为 1 到 65535 之间的端口。" >&2
+  exit 2
+fi
+WORKSTATION_PORT="$((10#$WORKSTATION_PORT))"
 
-# Re-running this launcher should replace the previous web process instead of
-# failing with "address already in use". Limit termination to processes that
-# actually own the selected TCP port; never use a broad Python/uvicorn match.
-existing_pids="$(collect_port_pids | sort -nu)"
-if [[ -n "$existing_pids" ]]; then
-  echo "发现端口 $WORKSTATION_PORT 已被旧进程占用，正在停止旧网页服务。"
-  while read -r pid; do
-    [[ "$pid" == "$$" ]] || kill -INT "$pid" 2>/dev/null || true
-  done <<< "$existing_pids"
-
-  for _ in {1..30}; do
-    [[ -z "$(collect_port_pids)" ]] && break
-    sleep 0.1
-  done
-
-  remaining_pids="$(collect_port_pids | sort -nu)"
-  if [[ -n "$remaining_pids" ]]; then
-    echo "旧网页服务未及时退出，发送终止信号。"
-    while read -r pid; do
-      [[ "$pid" == "$$" ]] || kill -TERM "$pid" 2>/dev/null || true
-    done <<< "$remaining_pids"
-    sleep 0.5
-  fi
-
-  remaining_pids="$(collect_port_pids | sort -nu)"
-  if [[ -n "$remaining_pids" ]]; then
-    echo "端口 $WORKSTATION_PORT 仍未释放，无法安全启动网页服务。" >&2
-    exit 4
-  fi
+# Keep the per-port lock through exec so concurrent launches have one owner.
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/fr5-traction-$UID"
+mkdir -p -- "$RUN_DIR"
+exec 8>"$RUN_DIR/web-$WORKSTATION_PORT.lock"
+startup_owner=0
+if flock -n 8; then
+  startup_owner=1
 fi
 
-exec python -m uvicorn app:app --host 127.0.0.1 --port "$WORKSTATION_PORT"
+probe_status=0
+python - "$WORKSTATION_PORT" "$startup_owner" <<'PY' || probe_status=$?
+import errno
+import http.client
+import json
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+startup_owner = sys.argv[2] == "1"
+if startup_owner:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                print(f"无法监听网页端口 {port}：{error.strerror}", file=sys.stderr)
+                sys.exit(4)
+        else:
+            sys.exit(0)
+
+def is_workstation():
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        connection.request("GET", "/openapi.json")
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        schema = json.loads(response.read(128 * 1024))
+        return (
+            schema["info"]["title"] == "FR5 Traction Workstation"
+            and "/api/health" in schema["paths"]
+        )
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return False
+    finally:
+        connection.close()
+
+deadline = time.monotonic() + (0 if startup_owner else 4)
+while True:
+    if is_workstation():
+        print(f"工作站已在运行：http://127.0.0.1:{port}/")
+        sys.exit(10)
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(0.15)
+if startup_owner:
+    print(f"网页端口 {port} 已被占用，未识别到 FR5 工作站。可用 ss -ltnp 'sport = :{port}' 查看监听者。", file=sys.stderr)
+else:
+    print(f"端口 {port} 的工作站启动尚未就绪，请查看原启动终端。", file=sys.stderr)
+sys.exit(4)
+PY
+if [[ "$probe_status" -eq 10 ]]; then
+  exit 0
+fi
+if [[ "$probe_status" -ne 0 ]]; then
+  exit "$probe_status"
+fi
+
+# One process owns the physical pedal and the in-memory motion lease.
+exec python -m uvicorn app:app --host 127.0.0.1 --port "$WORKSTATION_PORT" \
+  --workers 1 --log-level info

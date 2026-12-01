@@ -30,9 +30,14 @@ if kind == "curl":
 if kind == "snap":
     sys.exit(1)
 if kind in ("notify-send", "zenity"):
+    (root / f"{kind}_message").write_text(" ".join(sys.argv[2:]))
     sys.exit(0)
 (root / f"{kind}_pid").write_text(str(os.getpid()))
 if kind == "web":
+    if (root / "reuse_web").exists():
+        print("工作站已在运行：http://127.0.0.1:8081/", flush=True)
+        sys.exit(0)
+    print("Uvicorn running on http://127.0.0.1:8081", flush=True)
     (root / "web_started").touch()
 elif kind == "firefox":
     assert (root / "web_started").exists(), "Browser opened before web server"
@@ -162,6 +167,17 @@ class TabletStartupTest(unittest.TestCase):
         (self.root / "close_browser").touch()
         self.assertEqual(0, self.process.wait(timeout=8))
 
+    def test_existing_manual_workstation_does_not_start_another_desktop(self):
+        (self.root / "reuse_web").touch()
+        result = subprocess.run(
+            ["bash", str(self.launcher)], env=self.environment, capture_output=True,
+            text=True, timeout=6, check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("请使用已有界面", (self.root / "notify-send_message").read_text())
+        self.assertFalse((self.root / "browser_started").exists())
+        self.assertEqual(0, self.attempts())
+
     def test_controller_initialization_failure_retries_without_closing_ui(self):
         (self.root / "robot_ready").touch()
         self.start()
@@ -194,6 +210,18 @@ class TabletStartupTest(unittest.TestCase):
             pid = int((self.root / f"{kind}_pid").read_text())
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+
+    def test_duplicate_open_keeps_existing_supervisor_and_web_process(self):
+        self.start()
+        web_pid = (self.root / "web_pid").read_text()
+        second = subprocess.run(
+            ["bash", str(self.launcher)], env=self.environment,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3,
+            check=False,
+        )
+        self.assertEqual(0, second.returncode, second.stdout.decode())
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(web_pid, (self.root / "web_pid").read_text())
 
     def test_runtime_exit_keeps_ui_without_restarting_robot(self):
         (self.root / "robot_ready").touch()

@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Any
 
+from .hold_input import HoldFeedback
+
 
 class RosBridgeError(RuntimeError):
     """Raised when ROS2 is unavailable or rejects a request."""
@@ -55,10 +57,16 @@ class RosBridge:
         self._clients: dict[str, Any] = {}
         self._parameter_clients: dict[str, Any] = {}
         self._heartbeat_publisher: Any = None
+        self._hold_publisher: Any = None
+        self._timed_hold_publisher: Any = None
+        self._hold_message: Any = None
+        self._timed_hold = False
         self._started = False
         self._last_joint_at = 0.0
         self._last_traction_at = 0.0
         self._sequence = 0
+        self._hold_stop_sequence = 0
+        self._expected_hold_parameters: dict[str, float] = {}
         self._fr5: dict[str, Any] = {
             "valid": False,
             "frame_id": "base_link",
@@ -81,6 +89,9 @@ class RosBridge:
             "message": "等待 ROS2 牵引管理器状态",
         }
         self._history: dict[str, Any] = {"valid": False, "summaries": []}
+        self._manual_handoff_status = 0
+        self._robot_mode: int | None = None
+        self._robot_mode_at = 0.0
 
     def start(self) -> None:
         try:
@@ -89,7 +100,7 @@ class RosBridge:
             from fr_traction.srv import SetTargetForce
             from rcl_interfaces.srv import SetParametersAtomically
             from sensor_msgs.msg import JointState
-            from std_msgs.msg import Empty
+            from std_msgs.msg import Empty, Int8
             from std_srvs.srv import Trigger
         except ImportError:
             return
@@ -119,9 +130,30 @@ class RosBridge:
         self._node.create_subscription(
             TractionHistory, "/traction/history", self._on_history, history_qos
         )
+        self._node.create_subscription(
+            Int8, "/controller_manager/manual_handoff_status", self._on_manual_handoff_status, history_qos
+        )
+        self._node.create_subscription(Int8, "/controller_manager/robot_mode", self._on_robot_mode, 1)
         self._heartbeat_publisher = self._node.create_publisher(
             Empty, "/traction/ui_heartbeat", qos
         )
+        from rclpy.duration import Duration
+
+        self._hold_message = Int8
+        self._hold_publisher = self._node.create_publisher(
+            Int8, "/traction/hold_intent",
+            rclpy.qos.QoSProfile(depth=1, lifespan=Duration(seconds=0.2)),
+        )
+        self._timed_hold_publisher = None
+        try:
+            from fr_traction.msg import TimedHoldIntent
+        except ImportError:
+            pass
+        else:
+            self._timed_hold = TimedHoldIntent
+            self._timed_hold_publisher = self._node.create_publisher(
+                TimedHoldIntent, "/traction/local_hold_intent", rclpy.qos.QoSProfile(depth=1),
+            )
         self._clients = {
             "prepare": self._node.create_client(Trigger, "/traction/prepare"),
             "start": self._node.create_client(Trigger, "/traction/start"),
@@ -160,6 +192,7 @@ class RosBridge:
 
     def stop(self) -> None:
         self._started = False
+        self._hold_publisher = None
         if self._executor is not None:
             self._executor.shutdown(timeout_sec=1.0)
         if self._node is not None:
@@ -251,6 +284,13 @@ class RosBridge:
             else [0.0, 0.0, 0.0]
         )
         with self._lock:
+            hold_direction = int(getattr(message, "hold_direction", 0))
+            completion = getattr(message, "hold_completion_count", None)
+            if hold_direction == 0 and (
+                self._traction.get("hold_direction", 0) != 0
+                or completion != self._traction.get("hold_completion_count")
+            ):
+                self._hold_stop_sequence += 1
             self._traction = {
                 "valid": True,
                 "state": int(message.state),
@@ -259,6 +299,18 @@ class RosBridge:
                 "calibrated": bool(getattr(message, "calibrated", False)),
                 "direction_available": bool(getattr(message, "direction_available", False)),
                 "direction_locked": bool(getattr(message, "direction_locked", False)),
+                "hold_to_move": bool(getattr(message, "hold_to_move", False)),
+                "hold_direction": hold_direction,
+                "hold_completion_count": completion,
+                "hold_speed_mm_s": getattr(message, "hold_speed_mm_s", None),
+                "hold_slack_force_n": getattr(message, "hold_slack_force_n", None),
+                "hold_direction_lock_force_n": getattr(message, "hold_direction_lock_force_n", None),
+                "hold_rope_slack": getattr(message, "hold_rope_slack", None),
+                "pose_compensation_enabled": bool(getattr(message, "pose_compensation_enabled", False)),
+                "pose_compensation_supported": bool(getattr(message, "pose_compensation_supported", False)),
+                "hold_reverse_available": bool(getattr(message, "hold_reverse_available", False)),
+                "hold_boundary_blocked": bool(getattr(message, "hold_boundary_blocked", False)),
+                "hold_boundary_direction": int(getattr(message, "hold_boundary_direction", 0)),
                 "position_reached": bool(getattr(message, "position_reached", False)),
                 "ready": bool(message.ready),
                 "target_force_n": float(message.target_force_n),
@@ -327,12 +379,23 @@ class RosBridge:
                 "summaries": [self._summary_to_dict(item) for item in message.summaries],
             }
 
-    def snapshot(self) -> dict[str, Any]:
+    def _on_manual_handoff_status(self, message: Any) -> None:
+        with self._lock:
+            self._manual_handoff_status = int(message.data)
+
+    def _on_robot_mode(self, message: Any) -> None:
+        with self._lock:
+            self._robot_mode = int(message.data)
+            self._robot_mode_at = time.monotonic()
+
+    def snapshot(self, *, include_history: bool = True) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
             fr5 = copy.deepcopy(self._fr5)
+            fr5["robot_mode"] = self._robot_mode if now - self._robot_mode_at <= 0.5 else None
             traction = copy.deepcopy(self._traction)
-            history = copy.deepcopy(self._history)
+            traction["manual_handoff_status"] = self._manual_handoff_status
+            history = copy.deepcopy(self._history) if include_history else None
             joint_age_ms = (
                 None if self._last_joint_at == 0 else int((now - self._last_joint_at) * 1000)
             )
@@ -342,13 +405,23 @@ class RosBridge:
                 else int((now - self._last_traction_at) * 1000)
             )
             sequence = self._sequence
+            hold_parameters_synced = self._hold_parameters_synced(traction)
+            hold_input_healthy = self._hold_input_healthy(now)
+        if traction.get("hold_to_move") and traction.get("ready"):
+            if not hold_input_healthy:
+                traction["ready"] = False
+                traction["message"] = "等待新鲜机械臂反馈"
+            elif not hold_parameters_synced:
+                traction["ready"] = False
+                traction["message"] = "正在同步加减力参数"
+        traction["hold_input_feedback_healthy"] = hold_input_healthy
         fr5["data_age_ms"] = joint_age_ms
         traction["data_age_ms"] = traction_age_ms
         fr5["connected"] = bool(fr5.get("valid") and joint_age_ms is not None and joint_age_ms <= 500)
         traction["connected"] = bool(
             traction.get("valid") and traction_age_ms is not None and traction_age_ms <= 500
         )
-        return {
+        result = {
             "schema_version": "2.0",
             "timestamp_wall": time.time(),
             "sequence": sequence,
@@ -356,8 +429,51 @@ class RosBridge:
             "frame_id": "base_link",
             "fr5": fr5,
             "traction": traction,
-            "history": history,
         }
+        if include_history:
+            result["history"] = history
+        return result
+
+    def _hold_input_healthy(self, now: float) -> bool:
+        traction = self._traction
+        return (
+            self._started and bool(traction.get("hold_to_move")) and bool(traction.get("calibrated"))
+            and 0 <= now - self._last_joint_at <= 0.25
+            and 0 <= now - self._last_traction_at <= 0.25
+            and bool(self._fr5.get("valid")) and traction.get("state") not in (0, 9, 10, 11)
+            and "示教" not in str(traction.get("message", ""))
+        )
+
+    def _hold_parameters_synced(self, traction: dict) -> bool:
+        return all(traction.get(name) in (None, value)
+                   for name, value in self._expected_hold_parameters.items())
+
+    def hold_feedback(self) -> HoldFeedback:
+        now = time.monotonic()
+        with self._lock:
+            traction = self._traction
+            parameters_synced = self._hold_parameters_synced(traction)
+            healthy = self._hold_input_healthy(now)
+            return HoldFeedback(
+                healthy=healthy,
+                ready=(healthy and parameters_synced and bool(traction.get("ready"))
+                       and traction.get("hold_direction") == 0),
+                reverse_available=bool(traction.get("hold_reverse_available")),
+                stop_sequence=self._hold_stop_sequence,
+                normal_handoff=(healthy and parameters_synced and not traction.get("ready")
+                                and traction.get("stop_reason") == "HOLD_RELEASED"
+                                and traction.get("message") in ("正在确认伺服停止", "等待机械臂停稳")),
+                motion_active=healthy and bool(traction.get("hold_direction")),
+                stop_reason=str(traction.get("stop_reason", "")),
+            )
+
+    def publish_hold(self, direction: int, reason: str = "HOLD_RELEASED") -> None:
+        if self._started and self._hold_publisher is not None:
+            self._hold_publisher.publish(self._hold_message(data=direction))
+            if self._timed_hold_publisher is not None:
+                self._timed_hold_publisher.publish(self._timed_hold(
+                    data=direction, monotonic_ns=time.monotonic_ns(), stop_reason=reason if not direction else "",
+                ))
 
     def heartbeat(self) -> None:
         if self._heartbeat_publisher is not None:
@@ -392,21 +508,38 @@ class RosBridge:
 
     def set_target_force_limit(self, limit_n: float) -> None:
         """Keep the manager's accepted targets aligned with the persisted UI range."""
+        self._set_manager_double("target_force_max_n", limit_n, "目标力上限")
+
+    def set_hold_speed(self, speed_mm_s: float) -> None:
+        self._set_manager_double("hold_speed_mm_s", speed_mm_s, "加减力速度")
+
+    def expect_hold_speed(self, speed_mm_s: float) -> None:
+        with self._lock:
+            self._expected_hold_parameters["hold_speed_mm_s"] = speed_mm_s
+
+    def expect_hold_thresholds(self, thresholds: dict[str, float]) -> None:
+        with self._lock:
+            self._expected_hold_parameters.update(thresholds)
+
+    def _set_manager_double(self, name: str, value: float, label: str) -> None:
+        self.set_hold_parameters({name: value}, label)
+
+    def set_hold_parameters(self, parameters: dict[str, float], label: str = "加减力参数") -> None:
         if not self._started or self._node is None:
-            raise RosBridgeError("ROS2牵引系统不可用，目标力上限未保存")
+            raise RosBridgeError(f"ROS2牵引系统不可用，{label}未保存")
         client = self._clients.get("set_target_force_limit")
         if client is None or not client.wait_for_service(timeout_sec=0.8):
-            raise RosBridgeError("目标力上限参数服务不可用，设置未保存")
+            raise RosBridgeError(f"{label}参数服务不可用，设置未保存")
         from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 
         request = client.srv_type.Request()
         request.parameters = [Parameter(
-            name="target_force_max_n",
-            value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(limit_n)),
-        )]
-        response = self._wait_for_future(client.call_async(request), 2.0, "设置目标力上限")
+            name=name,
+            value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(value)),
+        ) for name, value in parameters.items()]
+        response = self._wait_for_future(client.call_async(request), 2.0, f"设置{label}")
         if not response.result.successful:
-            raise RosBridgeError(response.result.reason or "控制器拒绝目标力上限，设置未保存")
+            raise RosBridgeError(response.result.reason or f"控制器拒绝{label}，设置未保存")
 
     def set_operation_mode(self, mode: int) -> dict[str, Any]:
         if not self._started or self._node is None:

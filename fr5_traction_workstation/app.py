@@ -7,6 +7,7 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import math
 import os
 import signal
@@ -27,15 +28,19 @@ from starlette.background import BackgroundTask
 
 try:
     from .backend.auto_recovery import TransientFaultRecovery
+    from .backend.hold_input import INPUT_LEASE_S, HoldInput, LinuxFootPedal
     from .backend.ros_bridge import RosBridge, RosBridgeError
 except ImportError:
     from backend.auto_recovery import TransientFaultRecovery
+    from backend.hold_input import INPUT_LEASE_S, HoldInput, LinuxFootPedal
     from backend.ros_bridge import RosBridge, RosBridgeError
 
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-SESSION_ROOT = (ROOT / "debug" / "traction_sessions").resolve()
+SESSION_ROOT = (
+    ROOT / Path(os.environ.get("FR5_TRACTION_DATA_DIR") or "debug/traction_sessions").expanduser()
+).resolve()
 OPERATIONS_PATH = SESSION_ROOT / "operations.csv"
 OPERATION_LOCK = threading.Lock()
 SETTINGS_PATH = Path(
@@ -46,8 +51,11 @@ SETTINGS_PATH = Path(
 ).expanduser()
 SETTINGS_LOCK = threading.Lock()
 SETTINGS_UPDATE_LOCK = threading.Lock()
-DEFAULT_SETTINGS = {"traction_force_limit_n": 100.0}
+HOLD_THRESHOLD_DEFAULTS = {"hold_slack_force_n": 5.0, "hold_direction_lock_force_n": 8.0}
+DEFAULT_SETTINGS = {"traction_force_limit_n": 100.0, "hold_speed_mm_s": 50.0, **HOLD_THRESHOLD_DEFAULTS}
 bridge = RosBridge()
+hold_input = HoldInput(supervised_pedal=True)
+logger = logging.getLogger(__name__)
 
 OPERATION_NAMES = {
     "/api/traction/prepare": "重新校准",
@@ -61,6 +69,7 @@ OPERATION_NAMES = {
     "/api/traction/emergency-recover": "急停恢复",
     "/api/traction/reset-fault": "故障复位",
     "/api/settings": "保存参数",
+    "/api/settings/hold-speed": "设置加减力速度",
     "/api/system/shutdown": "关闭程序",
 }
 
@@ -77,7 +86,20 @@ def _read_settings() -> dict[str, float]:
         limit = 100.0
     if not math.isfinite(limit):
         limit = 100.0
-    return {"traction_force_limit_n": max(1.0, limit)}
+    try:
+        speed = float(raw.get("hold_speed_mm_s", 50.0)) if isinstance(raw, dict) else 50.0
+    except (TypeError, ValueError):
+        speed = 50.0
+    thresholds = dict(HOLD_THRESHOLD_DEFAULTS)
+    if isinstance(raw, dict):
+        try:
+            slack, lock = (float(raw.get(name, default)) for name, default in thresholds.items())
+            if 0.0 < slack < lock and math.isfinite(lock):
+                thresholds.update(hold_slack_force_n=slack, hold_direction_lock_force_n=lock)
+        except (TypeError, ValueError):
+            pass
+    return {"traction_force_limit_n": max(1.0, limit),
+            "hold_speed_mm_s": speed if 1.0 <= speed <= 50.0 else 50.0, **thresholds}
 
 
 def _write_settings(settings: dict[str, float]) -> None:
@@ -166,15 +188,22 @@ def _operations_in_session(summary: dict, operations: list[dict]) -> list[dict]:
     ]
 
 
-def _apply_persisted_force_limit() -> None:
+def _apply_persisted_settings() -> None:
     with SETTINGS_UPDATE_LOCK:
         traction = bridge.snapshot().get("traction", {})
-        reported_limit = traction.get("target_force_max_n")
-        if not traction.get("connected") or reported_limit is None:
+        if not traction.get("connected"):
             return
-        desired_limit = _read_settings()["traction_force_limit_n"]
-        if reported_limit != desired_limit:
-            bridge.set_target_force_limit(desired_limit)
+        settings = _read_settings()
+        if traction.get("hold_to_move"):
+            reported_speed = traction.get("hold_speed_mm_s")
+            if any(traction.get(name) not in (None, settings[name]) for name in HOLD_THRESHOLD_DEFAULTS):
+                bridge.set_hold_parameters({name: settings[name] for name in (*HOLD_THRESHOLD_DEFAULTS, "hold_speed_mm_s")})
+            elif reported_speed is not None and reported_speed != settings["hold_speed_mm_s"]:
+                bridge.set_hold_speed(settings["hold_speed_mm_s"])
+        else:
+            reported_limit = traction.get("target_force_max_n")
+            if reported_limit is not None and reported_limit != settings["traction_force_limit_n"]:
+                bridge.set_target_force_limit(settings["traction_force_limit_n"])
 
 
 async def _sync_startup_settings() -> None:
@@ -184,7 +213,7 @@ async def _sync_startup_settings() -> None:
     # This task only synchronizes a parameter and never performs calibration.
     while True:
         try:
-            await asyncio.to_thread(_apply_persisted_force_limit)
+            await asyncio.to_thread(_apply_persisted_settings)
         except RosBridgeError:
             pass
         await asyncio.sleep(2.0)
@@ -197,20 +226,43 @@ async def _recover_transient_faults() -> None:
         await asyncio.sleep(0.5)
 
 
+async def _poll_hold_input() -> None:
+    pedal = LinuxFootPedal(os.environ.get("FR5_FOOT_PEDAL_DEVICE"))
+    try:
+        while True:
+            pressed = pedal.read()
+            direction = hold_input.poll(
+                pressed, bridge.hold_feedback(), interrupted=pedal.interrupted,
+            )
+            bridge.publish_hold(direction, hold_input.stop_reason)
+            await asyncio.sleep(0.04)
+    finally:
+        hold_input.stop()
+        bridge.publish_hold(0)
+        pedal.close()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    settings = _read_settings()
+    bridge.expect_hold_speed(settings["hold_speed_mm_s"])
+    bridge.expect_hold_thresholds({name: settings[name] for name in HOLD_THRESHOLD_DEFAULTS})
     bridge.start()
     settings_sync = asyncio.create_task(_sync_startup_settings())
     auto_recovery = asyncio.create_task(_recover_transient_faults())
+    pedal_input = asyncio.create_task(_poll_hold_input())
     try:
         yield
     finally:
         settings_sync.cancel()
         auto_recovery.cancel()
+        pedal_input.cancel()
         with suppress(asyncio.CancelledError):
             await settings_sync
         with suppress(asyncio.CancelledError):
             await auto_recovery
+        with suppress(asyncio.CancelledError):
+            await pedal_input
         bridge.stop()
 
 
@@ -232,21 +284,53 @@ async def record_operation(request: Request, call_next):
         operator = unquote(request.headers.get("x-operator", "--"))
         role = unquote(request.headers.get("x-role", "--"))
         detail = unquote(request.headers.get("x-operation-detail", "{}"))
-        _write_operation(
-            action, operator, role, detail, status_code, bridge.snapshot()
-        )
+        try:
+            await asyncio.to_thread(
+                _write_operation, action, operator, role, detail, status_code,
+                bridge.snapshot(include_history=False),
+            )
+        except OSError:
+            logger.exception("无法写入操作记录：%s", action)
 
 
 class TargetRequest(BaseModel):
-    target_force_n: float = Field(ge=1.0, allow_inf_nan=False)
+    target_force_n: float = Field(ge=0.0, allow_inf_nan=False)
 
 
 class SettingsRequest(BaseModel):
     traction_force_limit_n: float = Field(ge=1.0, allow_inf_nan=False)
 
 
+class HoldSpeedSettingsRequest(BaseModel):
+    hold_speed_mm_s: float = Field(ge=1.0, le=50.0, allow_inf_nan=False)
+    hold_slack_force_n: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    hold_direction_lock_force_n: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+
+
 class OperationModeRequest(BaseModel):
     mode: Literal[1, 2, 3]
+
+
+class PedalPresenceRequest(BaseModel):
+    page_id: str = Field(min_length=1, max_length=80)
+    sequence: int = Field(ge=0)
+    visible: bool
+    sent_at_ms: int
+
+
+class HoldRequest(BaseModel):
+    action: Literal["start", "keepalive", "stop"]
+    direction: Literal[-1, 0, 1]
+    press_id: str = Field(min_length=1, max_length=80)
+    page_id: str = Field(min_length=1, max_length=80)
+    sent_at_ms: int
+    stream_challenge: int | None = Field(default=None, ge=1)
+
+
+def _workstation_state(*, include_history: bool = True) -> dict:
+    snapshot = bridge.snapshot(include_history=include_history)
+    snapshot["pedal_connected"] = hold_input.pedal_connected
+    return snapshot
 
 
 @app.get("/")
@@ -267,7 +351,7 @@ def health() -> dict:
 
 @app.get("/api/state")
 def state() -> dict:
-    return bridge.snapshot()
+    return _workstation_state()
 
 
 @app.get("/api/settings")
@@ -277,13 +361,43 @@ def get_settings() -> dict:
 
 @app.post("/api/settings")
 def save_settings(request: SettingsRequest) -> dict:
-    settings = {"traction_force_limit_n": float(request.traction_force_limit_n)}
     with SETTINGS_UPDATE_LOCK:
+        settings = _read_settings()
+        settings["traction_force_limit_n"] = request.traction_force_limit_n
         try:
             bridge.set_target_force_limit(settings["traction_force_limit_n"])
         except RosBridgeError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         _write_settings(settings)
+    return settings
+
+
+@app.post("/api/settings/hold-speed")
+def save_hold_speed(request: HoldSpeedSettingsRequest) -> dict:
+    slack, lock = request.hold_slack_force_n, request.hold_direction_lock_force_n
+    if (slack is not None or lock is not None) and (slack is None or lock is None or lock <= slack):
+        raise HTTPException(status_code=422, detail="锁向阈值必须大于松绳阈值，请同时填写两项")
+    with SETTINGS_UPDATE_LOCK:
+        settings = _read_settings()
+        speed = request.hold_speed_mm_s
+        updates = {"hold_speed_mm_s": speed}
+        if slack is not None and lock is not None:
+            updates.update(hold_slack_force_n=slack, hold_direction_lock_force_n=lock)
+        try:
+            if len(updates) == 1:
+                bridge.set_hold_speed(speed)
+            else:
+                bridge.set_hold_parameters(updates)
+        except RosBridgeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        settings.update(updates)
+        try:
+            _write_settings(settings)
+        except OSError as error:
+            logger.exception("无法保存加减力参数")
+            raise HTTPException(status_code=500, detail="参数未保存，正在恢复上次设置") from error
+        bridge.expect_hold_speed(speed)
+        bridge.expect_hold_thresholds({name: settings[name] for name in HOLD_THRESHOLD_DEFAULTS})
     return settings
 
 
@@ -324,7 +438,9 @@ def _terminate_workstation() -> None:
 
 
 @app.post("/api/system/shutdown")
-def shutdown_program() -> dict:
+async def shutdown_program() -> dict:
+    hold_input.stop()
+    bridge.publish_hold(0)
     threading.Thread(target=_terminate_workstation, daemon=True).start()
     return {"success": True, "message": "工作站正在关闭"}
 
@@ -332,6 +448,48 @@ def shutdown_program() -> dict:
 @app.post("/api/traction/prepare")
 def prepare() -> dict:
     return _call("prepare")
+
+
+@app.post("/api/traction/pedal-presence")
+async def pedal_presence(request: PedalPresenceRequest) -> dict:
+    accepted = hold_input.presence(
+        request.page_id, request.sequence, request.visible, request.sent_at_ms,
+    )
+    if hold_input.direction == 0:
+        bridge.publish_hold(0, hold_input.stop_reason)
+    return {"success": accepted}
+
+
+@app.post("/api/traction/hold")
+async def hold(request: HoldRequest) -> dict:
+    if (request.direction == 0) != (request.action == "stop"):
+        raise HTTPException(422, "松开指令方向应为 0，按住指令方向应为正向或反向")
+    feedback = bridge.hold_feedback()
+    accepted = hold_input.web(
+        request.action, request.direction, request.press_id, request.page_id,
+        request.sent_at_ms, feedback, stream_challenge=request.stream_challenge,
+    )
+    if hold_input.direction == 0:
+        bridge.publish_hold(0, hold_input.stop_reason)
+    if not accepted:
+        if request.action == "keepalive":
+            return {"success": True, "holding": hold_input.owns_web_press(
+                request.page_id, request.press_id, request.direction,
+            )}
+        if hold_input.active_page() != request.page_id:
+            message = "页面控制连接已变化，请松开后重新按住"
+        elif request.direction < 0 and not feedback.reverse_available:
+            message = "没有可用的减力方向，请先用加力确认方向"
+        elif hold_input.pedal is not None and any(hold_input.pedal):
+            message = "请先松开踏板，再使用网页按钮"
+        elif not feedback.healthy:
+            message = "机械臂反馈未就绪，无法开始移动"
+        elif not feedback.ready:
+            message = "机械臂尚未就绪，当前加减力未开始"
+        else:
+            message = "本次按压已失效，未开始移动"
+        raise HTTPException(409, message)
+    return {"success": True}
 
 
 @app.post("/api/traction/target")
@@ -530,9 +688,72 @@ def export_session(session_id: str) -> FileResponse:
 @app.websocket("/ws")
 async def websocket_state(websocket: WebSocket) -> None:
     await websocket.accept()
+    include_history = websocket.query_params.get("history") != "0"
+    page_id = websocket.query_params.get("page_id", "")
+    if not 0 < len(page_id) <= 80:
+        try:
+            while True:
+                await websocket.send_json(_workstation_state(include_history=include_history))
+                await asyncio.sleep(0.1)
+        except WebSocketDisconnect:
+            return
+
+    # Echo a recent server challenge on this connection. Delayed replies
+    # expire against the original monotonic send time, without browser clocks.
+    sent: dict[int, float] = {}
+    challenge = 0
+    epoch = 0
+    next_state = 0.0
+    incoming = asyncio.create_task(websocket.receive_text())
     try:
         while True:
-            await websocket.send_json(bridge.snapshot())
-            await asyncio.sleep(0.1)
+            now = time.monotonic()
+            if now >= next_state:
+                state = _workstation_state(include_history=include_history)
+                challenge += 1
+                sent = {key: stamp for key, stamp in sent.items() if now - stamp < INPUT_LEASE_S}
+                sent[challenge] = now
+                active = hold_input.active_page()
+                hold_input.issue_press_challenge(page_id, challenge, now)
+                state["input_control"] = {
+                    "challenge": challenge,
+                    "epoch": epoch if active == page_id else 0,
+                    "busy": active is not None and active != page_id,
+                }
+                await websocket.send_json(state)
+                next_state = now + 0.1
+            done, _ = await asyncio.wait({incoming}, timeout=max(0, next_state - time.monotonic()))
+            if not done:
+                continue
+            payload = incoming.result()
+            incoming = asyncio.create_task(websocket.receive_text())
+            try:
+                message = json.loads(payload)
+            except ValueError:
+                continue
+            if not isinstance(message, dict) or type(message.get("epoch")) is not int:
+                continue
+            if message["epoch"] < epoch:
+                continue
+            if message.get("visible") is False:
+                epoch = message["epoch"]
+                if hold_input.release_page(page_id) and hold_input.direction == 0:
+                    bridge.publish_hold(0, hold_input.stop_reason)
+            elif type(message.get("challenge")) is int:
+                timestamp = sent.pop(message["challenge"], None)
+                if timestamp is not None:
+                    if message.get("visible") is True and hold_input.stream_presence(page_id, timestamp):
+                        epoch = message["epoch"]
+                    if message.get("watch_pedal") is True:
+                        hold_input.watch_pedal(page_id, timestamp)
     except WebSocketDisconnect:
         return
+    finally:
+        incoming.cancel()
+        had_input = hold_input.direction != 0
+        released = hold_input.release_page(page_id)
+        hold_input.close_pedal_watch(page_id)
+        if (released or had_input) and hold_input.direction == 0:
+            bridge.publish_hold(0, hold_input.stop_reason)
+        with suppress(asyncio.CancelledError, WebSocketDisconnect):
+            await incoming

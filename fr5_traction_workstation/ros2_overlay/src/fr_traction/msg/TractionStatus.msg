@@ -26,6 +26,11 @@ bool ready
 bool calibrated
 bool direction_available
 bool direction_locked
+bool hold_to_move
+int8 hold_direction
+bool hold_reverse_available
+bool hold_boundary_blocked
+int8 hold_boundary_direction
 float64 target_force_n
 float64 target_force_max_n
 float64 actual_force_n
@@ -51,3 +56,10 @@ geometry_msgs/Vector3 lateral_correction_velocity_base
 string fault_code
 string stop_reason
 string message
+uint64 hold_completion_count
+float64 hold_speed_mm_s
+float64 hold_slack_force_n
+float64 hold_direction_lock_force_n
+bool hold_rope_slack
+bool pose_compensation_enabled
+bool pose_compensation_supported

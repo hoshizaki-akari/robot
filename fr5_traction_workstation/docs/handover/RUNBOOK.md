@@ -1,5 +1,9 @@
 # 运行、部署与演示手册
 
+`codex/hold-to-move` 的操作和正式启用参数见 [按住移动版工作站](HOLD_TO_MOVE.md)。本文的三模式操作段落适用于历史版本。
+
+2026-11-09实体示教：工作台各流程持续检测实体拖动示教（白青色，手动为绿，自动为蓝；SDK判定，不读取灯光）。示教会结束当前软件任务；退出后等停止确认、健康新鲜静止反馈，自动重新校准并清旧方向，之后需手动开始，不自动续动。允许带载软件置零，不改硬件FT零点。原生拖拽歧义状态增加独立只读IsInDragTeach确认，控制器实际行为仍待现场验收。更新涉及Python driver和C++ manager，正式overlay须重新构建且ROS进程须重启才生效；只刷新网页只能加载状态提示。
+
 当前行为更新：2026-10-27。依据 `feat/multi-mode-traction` 本次新工作树编写；启动脚本和 `traction_system.launch.py` 是实际运行行为的依据。本文命令中的本机项目位置为 `/home/zhj/projects/robot/fr5_traction_workstation`。迁移机器时更换此路径，项目内部脚本会自行定位目录。
 
 用户已连接真机并允许只读查询。本次新工作流尚未替换原真机运行栈，未执行新流程的实机运动验收；构建、假 SDK 与隔离 ROS 测试范围见 MACHINE_AND_VALIDATION。本文启动命令会接管硬件，不能用于只读确认连通性。
@@ -88,7 +92,7 @@ GITHUB_MIRROR_PREFIX= bash scripts/tablet_setup_env.sh
 
 ## 4. 硬件网络前提
 
-机器人默认 IP 为 `192.168.58.2`。原生一体机建议单独有线网卡 `192.168.58.10/24`，网关和 DNS 留空，Wi-Fi 负责互联网，避免机器人网口成为默认路由。
+两个正式启动脚本默认连接控制柜网口 0 的 `192.168.57.2`，可用 `FR5_ROBOT_IP` 覆盖。直连网口 0 时本机使用同网段的专用有线地址，例如已核对的 `192.168.57.10/24`，网关和 DNS 留空，Wi-Fi 负责互联网。绕过脚本直接 `ros2 launch` 时须按实际柜口传 `robot_ip:=...`，该入口仍保留 `192.168.58.2` 默认值。
 
 实际布线和 KWR75D 的控制器配置见同目录硬件交接文档。电脑通过 FR5 SDK 获取已接入机器人控制器的力传感器数据，当前工作站不直接打开 KWR75D 的串口或独立网络地址。
 
@@ -96,10 +100,10 @@ GITHUB_MIRROR_PREFIX= bash scripts/tablet_setup_env.sh
 
 ```bash
 ip -br address
-ip route get 192.168.58.2
-ping -c 3 192.168.58.2
-timeout 2 bash -c '</dev/tcp/192.168.58.2/20003'
-timeout 2 bash -c '</dev/tcp/192.168.58.2/20004'
+robot_ip="${FR5_ROBOT_IP:-192.168.57.2}"
+ip route get "$robot_ip"
+ping -c 3 "$robot_ip"
+timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/20003"' _ "$robot_ip"
 ```
 
 20003 是命令 XML-RPC，20004 是 SDK 实时状态流。TCP 能连通只证明网络端口可达；不能证明力传感器已激活、数据帧兼容、机器人使能或方向正确。`tablet_start.sh` 只探测 20003，没有同时探测 20004。WSL 故障先区分 Windows 宿主网卡和 WSL 内路由；不要仅给 WSL 虚拟网卡随意配置上述物理网口地址。
@@ -125,17 +129,17 @@ bash run_workstation.sh
 
 浏览器打开 `http://127.0.0.1:8081/`。确认驱动有 `FR5 direct driver connected` 日志，manager 进入 `READY` 且状态 `calibrated=true`，实时位姿/关节/力更新且没有故障，再进入操作流程；不必手动点击初始校准。驱动连上日志只是中间条件；桌面监督器用该行结束首次连接重试，不会等到manager的READY才显示网页。
 
-终端模式关闭时分别在网页和 ROS launch 所在终端按 Ctrl+C。直接关闭浏览器不会停止终端里独立启动的服务。牵引中的正常停止应先在页面按“结束牵引”完成模式对应流程；实体急停使用现场急停装置。不要将关闭 Python/ROS 进程视为日常卸力方式。
+终端模式关闭时，先松开按钮或踏板，确认机械臂停稳后分别在网页和 ROS launch 所在终端按 Ctrl+C。关闭浏览器会撤销运动请求，两个独立启动的终端服务会继续运行。现场急停使用实体急停装置。
 
-重跑 `start_ros_stack.sh` 会查找当前用户所有匹配的本项目 launch/direct driver/manager/controller 进程，先 INT、再 TERM；匹配不按路径或 ROS domain 隔离。重跑 `run_workstation.sh` 会停止占用所选 TCP 端口的进程，也不核实它一定属于本项目。两者都不是无副作用的检查命令；换端口可避免接管其他服务。
+`start_ros_stack.sh` 检测到当前用户已有 FR5 驱动或同一 ROS 域的牵引控制器时拒绝重复启动。重复运行 `run_workstation.sh` 时，脚本识别已有 FR5 网页并输出原地址，成功退出。并行启动使用同端口锁，其他程序占用该端口时提示如何查看监听者。手动启动的网页已存在时，桌面入口提示使用已有界面。要更新已启动的运行程序，先停住动作并从原入口关闭进程，再用两个终端重新启动。
 
 | 环境变量 | 默认 / 实际用途 |
 |---|---|
-| `FR5_ROBOT_IP` | `192.168.58.2`，当前 ROS 入口和桌面连通性检查使用 |
-| `FR5_SDK_PYTHON_PATH` | 项目内 `vendor/fairino-python-sdk/linux`；`tablet_start.sh` 会固定为此路径 |
-| `FR5_TRACTION_DATA_DIR` | 开发入口默认相对路径 `debug/traction_sessions`；桌面入口固定为项目内绝对路径。开发时也建议如上显式设绝对路径 |
+| `FR5_ROBOT_IP` | `192.168.57.2`，当前 ROS 入口和桌面连通性检查使用 |
+| `FR5_SDK_PYTHON_PATH` | 项目内 `vendor/fairino-python-sdk/linux`，双终端和桌面入口均可覆盖 |
+| `FR5_TRACTION_DATA_DIR` | 项目内 `debug/traction_sessions`；自定义相对路径从项目目录解析，ROS 和网页须使用同一目录 |
 | `WORKSTATION_PORT` | 8081；网页只监听 `127.0.0.1`；改成 8082 时浏览器也使用 8082 |
-| `FR5_VENV_DIR` | 仅 `run_workstation.sh` 可覆盖，默认父目录 `.venv`；安装脚本和桌面完整性检查仍认固定位置 |
+| `FR5_VENV_DIR` | 默认父目录 `.venv`，双终端的网页入口和桌面入口均可覆盖 |
 | `FR5_ROS_WS` | 仅网页/预检脚本用于选择 install 路径；**版本 2 ROS 启动固定使用本项目 overlay，不接受此变量切工作区** |
 | `FR5_BASELINE_WS` | 仅版本 1 的归档工作区；使用旧网页时还需将 `FR5_ROS_WS` 显式指向相同归档 |
 | `FR5_USE_RVIZ` | false；当前包缺少 launch 引用的 `launch/moveit.rviz`，启用前需补资源并安装 RViz。网页 3D 不依赖该开关 |
@@ -153,19 +157,21 @@ cd /home/zhj/projects/robot/fr5_traction_workstation
 bash scripts/tablet_start.sh
 ```
 
-该监督器检查环境和Firefox，先用setsid启动网页并等待HTTP响应，立即打开独立Firefox配置的kiosk窗口；后台等待ROBOT_IP:20003，再启动ROS。首次连接前的初始化失败会清理本次ROS进程组、约3秒后重试；每次最多等待driver日志45秒。第一次出现driver connected后，运行故障不再自动重启或重校准，网页继续保留。关闭该专用窗口（Alt+F4）会触发 INT/TERM 清理两个后台进程组；普通 Firefox 窗口不由它管理。再次双击会替换记录在 PID 文件中的旧监督器。它不自行安装开机自启；需要时按ASUS部署指南第8节配置自动登录与autostart。
+监督器检查环境和 Firefox，确认本次启动的网页服务已经监听后打开全屏窗口。随后后台等待控制柜 20003，再启动 ROS。首次初始化失败时，确认本次 ROS 进程组完全退出后约 3 秒重试，每次最多等待驱动日志 45 秒。遇到已有控制栈或未确认进程组退出时保留网页并暂停重试。驱动已连接后发生运行故障，网页继续保留，等待人工处理。
+
+关闭该专用窗口（Alt+F4）会清理本次启动的网页和 ROS 进程组。重复双击提示使用现有窗口。桌面入口始终使用本项目版本 2 的 ROS 安装目录。需要开机启动时，按 ASUS 部署指南第 8 节配置自动登录与 autostart。
 
 | 位置 | 内容 |
 |---|---|
 | `~/.local/state/fr5-traction/logs/ros_*.log` | 桌面 ROS 启动和运行日志 |
 | `~/.local/state/fr5-traction/logs/web_*.log` | 桌面网页日志 |
-| `${XDG_RUNTIME_DIR:-/tmp}/fr5-traction-$UID/supervisor.pid` | 桌面监督器 PID |
+| `${XDG_RUNTIME_DIR:-/tmp}/fr5-traction-$UID/supervisor.lock` | 桌面单实例锁 |
 | `~/.local/share/fr5-traction/firefox-profile/` | 独立 Firefox 配置；snap 版改用 `~/snap/firefox/common/fr5-traction-profile/` |
 | `~/.local/state/fr5-traction/settings.json` | 网页持久化参数；可由 `FR5_WORKSTATION_SETTINGS_PATH` 覆盖 |
 | `~/.local/state/fr5-traction/zero_pose.json` | 历史遗留文件，新流程没有公开回零/设零/返回运动，不用为部署创建或迁移该文件 |
 | `debug/traction_sessions/` | 默认 session 文件和网页 `operations.csv` |
 
-网页 `app.py` 的操作记录/单次导出路径固定在项目 `debug/traction_sessions`，而 manager 的 `data_directory` 可独立配置。两者若不同，可能历史摘要存在但单次文件导出缺失；保持统一，迁移时一起备份。它们、venv、vendor、build/install 都不随普通 Git 提交保存。
+网页和 manager 默认使用本项目的 `debug/traction_sessions`。双终端模式自定义此路径时，两边须设置同一个 `FR5_TRACTION_DATA_DIR`。迁移时单独备份运行记录。记录、venv、vendor 和 build/install 都不随普通 Git 提交保存。
 
 ## 7. 演示边界与操作顺序
 
@@ -176,14 +182,14 @@ bash scripts/tablet_start.sh
 1. **省力拖拽（2，默认）**：自动校准完成后点击开始；由法奥原生辅助拖拽执行。结束等待原生 OFF 确认后停止并保位，不要求再次校准。
 2. **目标牵引（1）**：待机时医生施力至少 3 N，方向每 2 s 稳健更新；可直接点击开始，使用已有有效方向并锁定。全程直到点击结束都不改变方向。
 3. **没有方向时直接开始**：按用户确认沿真实工具Z−规划5秒内30厘米的平滑搜索，理论峰速112.5mm/s。达到3N立即停止，静止确认持续受力方向后进入正常牵引；若瞬时尖峰在停后消失，可在原5秒/30厘米预算内从静止继续，不重新计时。到限仍无稳定方向则停止提示，保留校准，不自动开始新搜索。该操作会实际移动机器人。
-4. **目标到位**：控制向设定值中心逼近；实际力在目标±2.5N内连续1.5s后停止保位，不要求controller已SETTLING。出带或反馈过期重新计时。例如10N目标在7.5–12.5N范围连续1.5秒即可停止，确认期间仍朝10N控制。之后外力变化不会自动追赶；修改目标可重新牵引，结束则保位并解锁方向。
-5. **卸力（3）及一键卸力**：有历史牵引方向时优先使用，否则使用最新有效方向。允许目标牵引/保持/拖拽期间一键卸力，原生拖拽须先确认退出再交接。沿减力方向最多 20 mm/s、临近 5 N 减速，真实合力 <5 N 即刻停止并保位。无方向时不自动猜方向。
+4. **目标到位**：控制向设定值中心逼近；实际力在目标±3N内连续1s后停止保位，不要求controller已SETTLING。出带或反馈过期重新计时。例如10N目标在7–13N范围连续1秒即可停止，确认期间仍朝10N控制。之后外力变化不会自动追赶；修改目标可重新牵引，结束则保位并解锁方向。
+5. **卸力（3）及一键卸力**：有历史牵引方向时优先使用，否则使用最新有效方向。允许目标牵引/保持/拖拽期间一键卸力，原生拖拽须先确认退出再交接。沿减力方向最多 20 mm/s、临近 1 N 减速，真实合力 ≤1 N 即刻停止并保位。无方向时不自动猜方向。
 
 恒力模式已经取消。可调目标上限默认 100 N，可在设置中提高至 100 N 以上；后端与 manager ROS 参数同步。实际受力超过 100 N / 150 N 不再触发工作站软件超力故障，有限值、通信、急停和控制柜自身保护仍保留。
 
 顶栏小按钮“重新校准”仅在停止、健康且无交接时使用；它是显式替换力基线，不是继续任务的前置步骤。当前页面及 HTTP/bridge/ROS 公开层均移除回零、设置零点、返回牵引前位姿和手动方向确定。旧文档的回零/返回流程不适用于本版本。
 
-2026-10-28操作界面：上方“拖拽／牵引／卸力”只显示状态，不可点击。拖拽时底部为“开始/结束拖拽、进入牵引、卸力”；牵引时为“开始/结束牵引、进入拖拽、卸力”；卸力时为“进入拖拽、进入牵引、卸力”。“进入”先结束当前动作并确认停止，再切换状态；医生随后手动点击开始。卸力中不能重复卸力，可点击进入其他状态结束卸力。
+2026-11-25 操作界面：上方“拖拽／牵引／卸力”显示真实状态，原来的三个动作位和滑杆继续供鼠标、触屏操作。使用脚踏时，对应按钮或滑杆端点显示选中轮廓。“进入”先结束当前动作并确认停止，再切换状态。进入拖拽或牵引后，由操作者单独执行开始。卸力中点“结束卸力”可提前结束。脚踏的选择、长踩和调力规则见[网页与数据](WEB_AND_DATA.md)。
 
 网页急停按钮已废弃。软件通信超时在健康静止后自动尝试有限复位，成功后等待手动开始；硬件保护、急停和停止失败仍须人工排查并用故障时顶栏“恢复设备”处理。该人工按钮会执行原有硬件恢复流程，确认现场条件后再点击。自动恢复不重启ROS、不重置受力基线、不自动续动。详细故障白名单及次数限制见WEB_AND_DATA。
 
@@ -298,25 +304,40 @@ source ros2_overlay/install/setup.bash
 
 阅读历史报告用于理解改动原因，运行时只依据当前分支、实际加载 install、现时参数、机器人反馈与当场验收。
 
-## 现有一体机更新（2026-10-28）
+## 现有一体机更新（按住移动版）
 
-按ASUS部署指南的一体机路径操作。先结束牵引，再以Alt+F4退出桌面工作站（终端启动则分别Ctrl+C关闭网页和ROS）；更新期间不运行SDK/控制进程。已有完整可运行环境使用以下增量更新，不重复apt/pip/rosdep联网安装：
+按住移动版发布分支为 `codex/hold-to-move`。开发机先审查工作站目录的修改及未跟踪文件，再提交并推送这个分支。一体机从远端更新已提交的版本。本版须随提交包含新的消息定义、输入处理、位姿补偿模型和网页脚本。
+
+在一体机结束牵引并关闭原工作站后，使用下面的增量部署命令。首行路径为一体机上实际的 Git 根目录，已有 ROS 2 Humble 和工作站依赖的一体机可直接增量编译。
 
 ```bash
-cd ~/projects/fr5_platform_ws
-git switch feat/multi-mode-traction
-git pull --ff-only origin feat/multi-mode-traction
-cd fr5_traction_workstation/ros2_overlay
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install --parallel-workers 2 \
-  --packages-select fairino_description fairino_msgs \
-    fairino5_v6_moveit2_config fr_traction \
-  --cmake-args -DBUILD_TESTING=OFF
-cd ..
-git log -1 --oneline
+(
+  set -e
+  cd ~/projects/fr5_platform_ws
+  branch=codex/hold-to-move
+  git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+  if git show-ref --verify --quiet "refs/heads/$branch"; then
+    git switch "$branch"
+  else
+    git switch -c "$branch" "origin/$branch"
+  fi
+  git merge --ff-only "origin/$branch"
+  git log -1 --oneline
+
+  cd fr5_traction_workstation/ros2_overlay
+  source /opt/ros/humble/setup.bash
+  colcon build --symlink-install --parallel-workers 2 \
+    --packages-select fairino_description fairino_msgs \
+      fairino5_v6_moveit2_config fr_traction \
+    --cmake-args -DBUILD_TESTING=OFF
+
+  cd ..
+  bash scripts/check_local_env.sh
+  bash scripts/tablet_start.sh
+)
 ```
 
-编译成功后执行 `bash scripts/tablet_start.sh` 或双击原桌面图标。首次安装或缺依赖时才用完整 `scripts/tablet_setup_env.sh`。仅Python driver改动仍需重启ROS加载；不要在正在牵引时热替换。若一体机使用其他克隆位置，将首行换为实际Git根目录。pull若因本机修改失败，先保留并处理差异，不使用reset强制覆盖。启动时保持绳带松弛供本次自动基线采集。
+`tablet_start.sh` 自动启动版本 2 和网页，默认控制柜地址为 `192.168.57.2`，浏览器端口为 `8081`。若更新因现场本地修改失败，先保留并核对差异。首次安装或缺少依赖时使用 `scripts/tablet_setup_env.sh`。实体一体机的踏板由 Linux 直接读取，可用离线检查确认当前账号是否能读 CM6K。已有一体机设置文件会继续使用，启动后在「参数设置」核对现场配置。
 
 ### 偶发成功慢回包的继续策略（2026-10-28）
 

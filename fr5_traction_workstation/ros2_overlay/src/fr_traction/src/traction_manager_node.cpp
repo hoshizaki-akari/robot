@@ -26,6 +26,8 @@
 #include "fr_traction/msg/traction_history.hpp"
 #include "fr_traction/msg/traction_record_summary.hpp"
 #include "fr_traction/msg/traction_status.hpp"
+#include "fr_traction/msg/pose_compensated_wrench.hpp"
+#include "fr_traction/msg/timed_hold_intent.hpp"
 #include "fr_traction/srv/set_target_force.hpp"
 #include "fr_traction/srv/set_operation_mode.hpp"
 #include "geometry_msgs/msg/twist.hpp"
@@ -36,6 +38,7 @@
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/float64.hpp"
+#include "std_msgs/msg/int8.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
 namespace fr_traction
@@ -105,7 +108,7 @@ public:
     calibration_window_s_ = declare_parameter("calibration_window_s", 1.0);
     calibration_min_samples_ = declare_parameter("calibration_min_samples", 80);
     calibration_max_angle_p95_deg_ = declare_parameter("calibration_max_angle_p95_deg", 15.0);
-    target_force_min_n_ = declare_parameter("target_force_min_n", 1.0);
+    target_force_min_n_ = declare_parameter("target_force_min_n", 0.0);
     target_force_max_n_ = declare_parameter("target_force_max_n", 100.0);
     auto_calibration_window_s_ = declare_parameter("auto_calibration_window_s", 0.5);
     auto_direction_min_force_n_ = declare_parameter("auto_direction_min_force_n", 3.0);
@@ -113,20 +116,28 @@ public:
     direction_search_distance_m_ = declare_parameter("direction_search_distance_m", 0.30);
     direction_search_duration_s_ = declare_parameter("direction_search_duration_s", 5.0);
     direction_search_max_speed_mps_ = declare_parameter("direction_search_max_speed_mps", 0.12);
-    unload_stop_force_n_ = declare_parameter("unload_stop_force_n", 5.0);
+    unload_stop_force_n_ = declare_parameter("unload_stop_force_n", 1.0);
     unload_speed_mps_ = declare_parameter("unload_speed_mps", 0.020);
+    hold_to_move_ = declare_parameter("hold_to_move", false);
+    pose_compensation_enabled_ = hold_to_move_ &&
+      declare_parameter("pose_compensation_enabled", false);
+    hold_speed_mm_s_ = declare_parameter("hold_speed_mm_s", 50.0);
+    hold_slack_force_n_ = declare_parameter("hold_slack_force_n", 5.0);
+    hold_direction_lock_force_n_ = declare_parameter("hold_direction_lock_force_n", 8.0);
+    hold_stop_response_timeout_s_ = declare_parameter("hold_stop_response_timeout_s", 10.0);
     const auto initial_mode = declare_parameter("operation_mode", 2);
     if (initial_mode < 1 || initial_mode > 3) {
       throw std::runtime_error("operation_mode must be target(1), drag(2) or unload(3)");
     }
-    operation_mode_ = static_cast<OperationMode>(initial_mode);
+    operation_mode_ = hold_to_move_ ?
+      OperationMode::POSITION_TRACTION : static_cast<OperationMode>(initial_mode);
     force_tolerance_n_ = declare_parameter("force_tolerance_n", 1.0);
     force_deadband_n_ = declare_parameter("force_deadband_n", 0.15);
     // The timeout now covers the direct, low-speed position return. It is not
     // a force-unloading timeout because RELEASING no longer runs force control.
     release_timeout_s_ = declare_parameter("release_timeout_s", 300.0);
-    position_reached_tolerance_n_ = declare_parameter("position_reached_tolerance_n", 2.5);
-    position_reached_confirm_s_ = declare_parameter("position_reached_confirm_s", 1.5);
+    position_reached_tolerance_n_ = declare_parameter("position_reached_tolerance_n", 3.0);
+    position_reached_confirm_s_ = declare_parameter("position_reached_confirm_s", 1.0);
     wrench_timeout_s_ = declare_parameter("wrench_timeout_s", 0.10);
     ee_state_timeout_s_ = declare_parameter("ee_state_timeout_s", 0.20);
     motion_pause_timeout_s_ = declare_parameter("motion_pause_timeout_s", 0.10);
@@ -173,7 +184,51 @@ public:
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = true;
         double proposed = target_force_max_n_;
+        double proposed_speed = hold_speed_mm_s_;
+        double proposed_slack = hold_slack_force_n_;
+        double proposed_lock = hold_direction_lock_force_n_;
         for (const auto & parameter : parameters) {
+          if (parameter.get_name() == "hold_slack_force_n" ||
+            parameter.get_name() == "hold_direction_lock_force_n")
+          {
+            if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+              !std::isfinite(parameter.as_double()) || parameter.as_double() <= 0.0)
+            {
+              result.successful = false;
+              result.reason = "松绳和锁向阈值须为正数";
+              return result;
+            }
+            if (hold_direction_ != 0 || controller_start_pending_ ||
+              controller_activation_confirming_ || controller_stop_count_ > 0 ||
+              physical_teach_active_ || is_motion_state(state_machine_.state()))
+            {
+              result.successful = false;
+              result.reason = "请结束运动并等待停稳后再设置阈值";
+              return result;
+            }
+            if (parameter.get_name() == "hold_slack_force_n") {
+              proposed_slack = parameter.as_double();
+            } else {
+              proposed_lock = parameter.as_double();
+            }
+          }
+          if (parameter.get_name() == "hold_speed_mm_s") {
+            if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+              !valid_hold_speed(parameter.as_double()))
+            {
+              result.successful = false;
+              result.reason = "加减力速度须在 1 至 50 mm/s 之间";
+              return result;
+            }
+            if (hold_direction_ != 0 || controller_start_pending_ || controller_stop_count_ > 0 ||
+              physical_teach_active_)
+            {
+              result.successful = false;
+              result.reason = "请松开踏板和按钮，等待停稳后再设置速度";
+              return result;
+            }
+            proposed_speed = parameter.as_double();
+          }
           if (parameter.get_name() != "target_force_max_n") {continue;}
           if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
           !std::isfinite(parameter.as_double()) || parameter.as_double() < target_force_min_n_)
@@ -191,8 +246,17 @@ public:
           result.reason = "Stop traction before reducing the configured maximum below its target";
           return result;
         }
+        if (proposed_lock <= proposed_slack) {
+          result.successful = false;
+          result.reason = "锁向阈值必须大于松绳阈值";
+          return result;
+        }
         target_force_max_n_ = proposed;
         target_force_n_ = std::min(target_force_n_, target_force_max_n_);
+        hold_speed_mm_s_ = proposed_speed;
+        if (proposed_slack != hold_slack_force_n_) {hold_slack_since_ = {};}
+        hold_slack_force_n_ = proposed_slack;
+        hold_direction_lock_force_n_ = proposed_lock;
         return result;
       });
     std::filesystem::create_directories(data_directory_);
@@ -217,11 +281,19 @@ public:
     native_drag_gate_stop_client_ = create_client<std_srvs::srv::Trigger>(
       native_drag_gate_stop_service_name_);
 
-    wrench_subscription_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
-      // The direct FR5 driver publishes this stream reliably. Match that
-      // QoS instead of downgrading the safety-critical feedback to best effort.
-      wrench_topic_, rclcpp::QoS(10).reliable(),
-      [this](const geometry_msgs::msg::WrenchStamped::SharedPtr message) {on_wrench(*message);});
+    if (pose_compensation_enabled_) {
+      pose_compensation_subscription_ = create_subscription<msg::PoseCompensatedWrench>(
+        wrench_topic_, rclcpp::QoS(10).reliable(),
+        [this](const msg::PoseCompensatedWrench::SharedPtr message) {
+          pose_compensation_supported_ = message->supported;
+          pose_compensation_at_ = std::chrono::steady_clock::now();
+          on_wrench(message->wrench);
+        });
+    } else {
+      wrench_subscription_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
+        wrench_topic_, rclcpp::QoS(10).reliable(),
+        [this](const geometry_msgs::msg::WrenchStamped::SharedPtr message) {on_wrench(*message);});
+    }
     ee_state_subscription_ = create_subscription<fairino_msgs::msg::PoseTwist>(
       ee_state_topic_, rclcpp::QoS(10).reliable(),
       [this](const fairino_msgs::msg::PoseTwist::SharedPtr message) {on_ee_state(*message);});
@@ -245,8 +317,18 @@ public:
     physical_teach_subscription_ = create_subscription<std_msgs::msg::Bool>(
       "/controller_manager/physical_teach_drag_active", rclcpp::QoS(1).reliable().transient_local(),
       [this](const std_msgs::msg::Bool::SharedPtr state) {
+        const bool changed = physical_teach_active_ != state->data;
         physical_teach_active_ = state->data;
-        if (state->data) {teach_exit_tare_pending_ = true;}
+        if (hold_to_move_) {
+          if (changed) {interrupt_hold_for_teaching();}
+          return;
+        }
+        if (state->data) {
+          teach_exit_tare_pending_ = true;
+          calibrated_ = false;
+          position_reached_ = false;
+          position_reached_started_at_.reset();
+        }
       });
     teach_drag_exit_subscription_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
       "/controller_manager/teach_drag_exit_wrench", rclcpp::QoS(10).reliable(),
@@ -257,12 +339,42 @@ public:
           stamp.nanoseconds() <= last_teach_drag_exit_stamp_ns_ ||
           std::abs((now() - stamp).seconds()) > 1.0) {return;}
         last_teach_drag_exit_stamp_ns_ = stamp.nanoseconds();
-        // Never erase force during a running traction task or fault. The
-        // physical-button event is eligible only after the workstation stops.
+        if (hold_to_move_) {
+          interrupt_hold_for_teaching();
+          return;
+        }
+        // The exit event can arrive before the Bool topic. Stop any software
+        // motion first, then tare from new stationary feedback, never a fault.
         if (state_machine_.state() == TractionState::FAULT ||
           state_machine_.state() == TractionState::EMERGENCY_STOP) {return;}
         pending_teach_baseline_ = baseline;
+        pending_teach_wrench_sequence_ = wrench_sequence_;
+        teach_exit_tare_pending_ = true;
+        calibrated_ = false;
+        position_reached_ = false;
+        position_reached_started_at_.reset();
       });
+    if (hold_to_move_) {
+      if (declare_parameter("local_timed_hold_intent", false)) {
+        timed_hold_subscription_ = create_subscription<msg::TimedHoldIntent>(
+          "/traction/local_hold_intent", rclcpp::QoS(1).reliable(),
+          [this](const msg::TimedHoldIntent::SharedPtr intent) {
+            on_hold_intent(intent->data, intent->monotonic_ns, true, intent->stop_reason);
+          });
+      } else {
+        hold_intent_subscription_ = create_subscription<std_msgs::msg::Int8>(
+          "/traction/hold_intent", rclcpp::QoS(1).reliable(),
+          [this](const std_msgs::msg::Int8::SharedPtr intent, const rclcpp::MessageInfo & info) {
+            on_hold_intent(intent->data, info.get_rmw_message_info().source_timestamp);
+          });
+      }
+      hold_feedback_subscription_ = create_subscription<std_msgs::msg::Bool>(
+        "/controller_manager/hold_feedback_ready", rclcpp::QoS(1).reliable(),
+        [this](const std_msgs::msg::Bool::SharedPtr status) {
+          hold_driver_feedback_ready_ = status->data;
+          hold_driver_feedback_at_ = std::chrono::steady_clock::now();
+        });
+    }
     velocity_subscription_ = create_subscription<std_msgs::msg::Float64>(
       velocity_command_topic_, rclcpp::QoS(10).reliable(),
       [this](const std_msgs::msg::Float64::SharedPtr message) {
@@ -348,7 +460,7 @@ public:
           response->message = "仅允许在实时反馈恢复后自动复位软件通信超时";
           return;
         }
-        handle_reset_fault(response);
+        handle_reset_fault(response, false);
       });
     target_force_service_ = create_service<srv::SetTargetForce>(
       "/traction/set_target_force",
@@ -376,6 +488,11 @@ public:
   }
 
 private:
+  static bool valid_hold_speed(double speed)
+  {
+    return std::isfinite(speed) && speed >= 1.0 && speed <= 50.0;
+  }
+
   void validate_parameters()
   {
     if (direction_correction_mode_name_ != "off" &&
@@ -397,7 +514,7 @@ private:
       std::isfinite(calibration_window_s_) && calibration_window_s_ > 0.0 &&
       calibration_min_samples_ > 0 && std::isfinite(calibration_max_angle_p95_deg_) &&
       calibration_max_angle_p95_deg_ > 0.0 && std::isfinite(target_force_min_n_) &&
-      target_force_min_n_ > 0.0 && std::isfinite(target_force_max_n_) &&
+      target_force_min_n_ >= 0.0 && std::isfinite(target_force_max_n_) &&
       target_force_max_n_ >= target_force_min_n_ &&
       std::isfinite(auto_calibration_window_s_) && auto_calibration_window_s_ > 0.0 &&
       std::isfinite(auto_direction_min_force_n_) && auto_direction_min_force_n_ > 0.0 &&
@@ -408,7 +525,7 @@ private:
       direction_search_duration_s_ <= 5.0 &&
       std::isfinite(direction_search_max_speed_mps_) && direction_search_max_speed_mps_ > 0.0 &&
       direction_search_max_speed_mps_ <= 0.12 &&
-      unload_stop_force_n_ == 5.0 &&
+      unload_stop_force_n_ == 1.0 &&
       std::isfinite(unload_speed_mps_) && unload_speed_mps_ > 0.0 && unload_speed_mps_ <= 0.020 &&
       std::isfinite(target_ramp_fast_nps_) && target_ramp_fast_nps_ > 0.0 &&
       std::isfinite(target_ramp_slow_nps_) && target_ramp_slow_nps_ > 0.0 &&
@@ -447,7 +564,12 @@ private:
       direction_correction_max_speed_mps_ > 0.0 &&
       std::isfinite(direction_follow_max_acceleration_mps2_) &&
       direction_follow_max_acceleration_mps2_ > 0.0;
-    if (!valid || !direction_valid) {
+    if (!valid || !direction_valid || !valid_hold_speed(hold_speed_mm_s_) ||
+      !std::isfinite(hold_slack_force_n_) || hold_slack_force_n_ <= 0.0 ||
+      !std::isfinite(hold_direction_lock_force_n_) || hold_direction_lock_force_n_ <= hold_slack_force_n_ ||
+      !std::isfinite(hold_stop_response_timeout_s_) ||
+      hold_stop_response_timeout_s_ <= 0.0)
+    {
       throw std::runtime_error("invalid traction manager safety or timing parameter");
     }
   }
@@ -472,7 +594,7 @@ private:
   {
     raw_wrench_ = force_from_message(message);
     if (!wrench_baseline_valid_ && finite(raw_wrench_)) {
-      wrench_baseline_ = raw_wrench_;
+      wrench_baseline_ = pose_compensation_enabled_ ? Vec3{} : raw_wrench_;
       wrench_baseline_valid_ = true;
     }
     latest_wrench_ = raw_wrench_ - wrench_baseline_;
@@ -616,7 +738,8 @@ private:
       controller_stop_count_ > 0 || controller_start_pending_ ||
       controller_activation_confirming_ ||
       native_drag_stop_pending_ || !readiness_check(reason) || !live_ee() ||
-      latest_joint_speed_norm_ > 0.02 || !finite(raw_wrench_))
+      latest_joint_speed_norm_ > 0.02 || (hold_to_move_ && !hold_stationary()) ||
+      !finite(raw_wrench_))
     {
       response->success = false;
       response->message = "重新校准仅允许在设备健康、反馈新鲜且机械臂停止时执行";
@@ -627,10 +750,14 @@ private:
     reset_session_state();
     latest_direction_valid_ = false;
     recorded_direction_valid_ = false;
+    hold_forward_direction_valid_ = false;
+    hold_teach_direction_pending_ = false;
+    hold_teach_direction_ambiguous_ = false;
+    hold_armed_ = false;
     auto_direction_samples_.clear();
     auto_direction_started_ = {};
     pending_teach_baseline_.reset();
-    apply_baseline(raw_wrench_);
+    apply_baseline(pose_compensation_enabled_ ? Vec3{} : raw_wrench_);
     response->success = true;
     response->message = "重新校准完成；后续结束、切换模式或重连无需重复校准";
   }
@@ -675,9 +802,36 @@ private:
       teach_exit_tare_pending_ = false;
       return;
     }
+    if (!teach_exit_tare_pending_ && !pending_teach_baseline_) {return;}
+    const auto state = state_machine_.state();
+    // Physical teaching invalidates the old load/direction throughout the
+    // workstation, including search, unloading and a reached position hold.
+    // Native-assisted drag must also finish, rather than automatically turn
+    // back on after the baseline changes.
+    if (operation_mode_ == OperationMode::ASSISTED_DRAG && state == TractionState::DRAGGING) {
+      auto response = std::make_shared<std_srvs::srv::Trigger::Response>();
+      handle_stop(response);
+      if (!response->success) {
+        enter_fault("PHYSICAL_TEACH_STOP_FAILED", response->message);
+      }
+      return;
+    }
+    if (operation_mode_ != OperationMode::ASSISTED_DRAG &&
+      (is_motion_state(state) || state == TractionState::POSITION_HOLD ||
+      state == TractionState::DIRECTION_LOCKED || controller_start_pending_ ||
+      controller_activation_confirming_))
+    {
+      if (!switch_client_ || !switch_client_->service_is_ready()) {
+        enter_fault("PHYSICAL_TEACH_STOP_UNAVAILABLE", "实体示教后的伺服停止服务不可用");
+        return;
+      }
+      complete_motion("PHYSICAL_TEACH_INTERRUPTED");
+    }
     if (!pending_teach_baseline_ || !teach_recalibration_allowed() || physical_teach_active_) {return;}
     std::string reason;
     if (!readiness_check(reason) || !live_ee() || latest_joint_speed_norm_ > 0.02 ||
+      norm(latest_ee_linear_velocity_) > 0.002 || norm(latest_ee_angular_velocity_) > 0.02 ||
+      wrench_sequence_ <= pending_teach_wrench_sequence_ || !finite(raw_wrench_) ||
       controller_stop_count_ > 0 || controller_start_pending_ || controller_activation_confirming_ ||
       native_drag_stop_pending_) {return;}
     latest_direction_valid_ = false;
@@ -686,9 +840,272 @@ private:
     locked_direction_ = {};
     auto_direction_samples_.clear();
     auto_direction_started_ = {};
-    apply_baseline(*pending_teach_baseline_);
+    // The exit frame can still contain inertia or an intermediate pose. Use
+    // the latest healthy stationary sample, not an old cached exit force.
+    apply_baseline(raw_wrench_);
     pending_teach_baseline_.reset();
     RCLCPP_INFO(get_logger(), "Force baseline reset after physical drag-teach exit (loaded tare allowed).");
+  }
+
+  bool hold_driver_feedback_available() const
+  {
+    return hold_driver_feedback_ready_ && fresh(hold_driver_feedback_at_, 0.35);
+  }
+
+  bool hold_stationary() const
+  {
+    return latest_joint_speed_norm_ <= 0.02 && norm(latest_ee_linear_velocity_) <= 0.002 &&
+           norm(latest_ee_angular_velocity_) <= 0.02;
+  }
+
+  bool pose_compensation_ready() const
+  {
+    return !pose_compensation_enabled_ ||
+           (pose_compensation_supported_ && fresh(pose_compensation_at_, 0.20));
+  }
+
+  bool hold_force_available() const
+  {
+    return !pose_compensation_enabled_ || fresh(pose_compensation_at_, 0.20);
+  }
+
+  double direction_confirmation_force_n() const
+  {
+    return hold_to_move_ ? hold_direction_lock_force_n_ : auto_direction_min_force_n_;
+  }
+
+  bool hold_teach_load_detected() const
+  {
+    return hold_teach_direction_pending_ && hold_force_available() &&
+           norm(latest_wrench_) > hold_slack_force_n_;
+  }
+
+  bool hold_ready() const
+  {
+    std::string reason;
+    return state_machine_.state() == TractionState::READY && calibrated_ &&
+           hold_force_available() &&
+           hold_driver_feedback_available() &&
+           switch_client_ && switch_client_->service_is_ready() &&
+           !physical_teach_active_ && !teach_exit_tare_pending_ && !hold_teach_load_detected() &&
+           controller_stop_count_ == 0 && !controller_start_pending_ &&
+           !hold_stop_confirmation_required_ &&
+           !controller_activation_confirming_ && !native_drag_stop_pending_ &&
+           readiness_check(reason) && motion_feedback_fresh() && hold_stationary();
+  }
+
+  void interrupt_hold_for_teaching()
+  {
+    hold_armed_ = false;
+    if (hold_direction_ != 0) {complete_motion("PHYSICAL_TEACH_INTERRUPTED");}
+    teach_exit_tare_pending_ = true;
+    hold_teach_direction_pending_ = true;
+    pending_teach_wrench_sequence_ = wrench_sequence_;
+    hold_teach_sample_sequence_ = wrench_sequence_;
+    hold_teach_stationary_since_ = {};
+    hold_teach_direction_started_ = {};
+    hold_teach_direction_ambiguous_ = false;
+    hold_teach_samples_.clear();
+    direction_locked_ = false;
+    hold_forward_direction_valid_ = false;
+    recorded_direction_valid_ = false;
+    latest_direction_valid_ = false;
+    hold_slack_since_ = {};
+    auto_direction_samples_.clear();
+    auto_direction_started_ = {};
+    force_filter_.reset();
+    filtered_wrench_ = {};
+  }
+
+  void update_hold_teach_direction()
+  {
+    if (!hold_teach_direction_pending_ || physical_teach_active_) {
+      return;
+    }
+    std::string reason;
+    if (!normal_stopped() || hold_direction_ != 0 || !readiness_check(reason) ||
+      !motion_feedback_fresh() || !hold_force_available() ||
+      !hold_stationary() || wrench_sequence_ <= pending_teach_wrench_sequence_ ||
+      controller_stop_count_ > 0 || controller_start_pending_ || controller_activation_confirming_)
+    {
+      hold_teach_stationary_since_ = {};
+      hold_teach_direction_started_ = {};
+      hold_teach_samples_.clear();
+      return;
+    }
+    if (hold_teach_stationary_since_.time_since_epoch().count() == 0) {
+      hold_teach_stationary_since_ = std::chrono::steady_clock::now();
+    }
+    if (!hold_teach_load_detected()) {
+      hold_teach_direction_started_ = {};
+      hold_teach_direction_ambiguous_ = false;
+      hold_teach_samples_.clear();
+      if (age_seconds(hold_teach_stationary_since_) >= 0.20) {
+        teach_exit_tare_pending_ = false;
+      }
+      // Tension can return after the arm settles and before either pedal is
+      // pressed. Keep checking for a direction until an action starts.
+      return;
+    }
+    if (hold_teach_direction_started_.time_since_epoch().count() == 0) {
+      hold_teach_direction_started_ = std::chrono::steady_clock::now();
+    }
+    if (wrench_sequence_ != hold_teach_sample_sequence_) {
+      hold_teach_sample_sequence_ = wrench_sequence_;
+      hold_teach_samples_.push_back(latest_wrench_);
+    }
+    if (!calibrated_ || age_seconds(hold_teach_stationary_since_) < 0.20 ||
+      age_seconds(hold_teach_direction_started_) < 0.20)
+    {
+      return;
+    }
+    const auto result = robust_calibrate_direction(hold_teach_samples_, 5, 15.0);
+    if (!result.success) {
+      if (age_seconds(hold_teach_direction_started_) >= 1.0) {
+        teach_exit_tare_pending_ = false;
+        hold_teach_direction_ambiguous_ = true;
+      }
+      hold_teach_stationary_since_ = {};
+      hold_teach_samples_.clear();
+      return;
+    }
+    recorded_direction_ = result.direction;
+    recorded_direction_valid_ = true;
+    hold_forward_direction_valid_ = true;
+    hold_teach_direction_pending_ = false;
+    RCLCPP_INFO(
+      get_logger(), "Physical drag-teach direction confirmed at %.2f N: [%.3f, %.3f, %.3f]",
+      norm(latest_wrench_), result.direction.x, result.direction.y, result.direction.z);
+    hold_teach_samples_.clear();
+    teach_exit_tare_pending_ = false;
+    hold_teach_direction_ambiguous_ = false;
+  }
+
+  void update_hold_slack()
+  {
+    if (calibrated_ && hold_force_available() && motion_feedback_fresh() && !physical_teach_active_ &&
+      !teach_exit_tare_pending_ && norm(latest_wrench_) <= hold_slack_force_n_ &&
+      norm(filtered_wrench_) <= hold_slack_force_n_)
+    {
+      if (hold_slack_since_.time_since_epoch().count() == 0) {
+        hold_slack_since_ = std::chrono::steady_clock::now();
+      }
+      if (age_seconds(hold_slack_since_) >= 0.20) {
+        // Keep the last axis for retreat. Tension loss only makes the next
+        // forward press reacquire direction; it does not cut off a retreat.
+        hold_forward_direction_valid_ = false;
+      }
+    } else {
+      hold_slack_since_ = {};
+    }
+  }
+
+  void on_hold_intent(
+    int8_t direction, int64_t source_stamp, bool monotonic = false,
+    const std::string & stop_reason = "")
+  {
+    if (direction == 0) {
+      if (hold_direction_ != 0) {
+        complete_motion(stop_reason.empty() ? "HOLD_RELEASED" : stop_reason);
+      }
+      hold_armed_ = true;
+      return;
+    }
+    // RMW source timestamps use the system clock. Receipt freshness alone
+    // would accept a queued press after the publisher's lease expired.
+    const auto epoch = monotonic ? std::chrono::steady_clock::now().time_since_epoch() :
+      std::chrono::system_clock::now().time_since_epoch();
+    const auto epoch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(epoch).count();
+    if ((direction != 1 && direction != -1) || (source_stamp > 0 &&
+      (source_stamp > epoch_ns || epoch_ns - source_stamp > 200000000)))
+    {
+      if (hold_direction_ != 0) {complete_motion("HOLD_INTENT_LOST");}
+      hold_armed_ = false;
+      return;
+    }
+    if (hold_direction_ != 0) {
+      if (hold_direction_ != direction || !fresh(hold_intent_at_, 0.20)) {
+        complete_motion("HOLD_INTENT_LOST");
+      } else {
+        hold_intent_at_ = std::chrono::steady_clock::now();
+      }
+      return;
+    }
+    if (!hold_armed_) {return;}
+    hold_armed_ = false;
+    if (!hold_ready()) {return;}
+    if (direction < 0 && !recorded_direction_valid_) {
+      stop_reason_ = "HOLD_NO_REVERSE_DIRECTION";
+      return;
+    }
+
+    const auto pressed_at = std::chrono::steady_clock::now();
+    try {
+      begin_motion_record();
+    } catch (const std::exception & error) {
+      if (record_stream_.is_open()) {record_stream_.close();}
+      record_stream_.clear();
+      stop_reason_ = "HOLD_RECORD_UNAVAILABLE";
+      RCLCPP_ERROR(get_logger(), "Hold press rejected: %s", error.what());
+      return;
+    }
+    if (!fresh(pressed_at, 0.20)) {
+      stop_reason_ = "HOLD_INTENT_LOST";
+      finalize_session();
+      return;
+    }
+
+    const bool reuse_direction = recorded_direction_valid_ &&
+      (direction < 0 || hold_forward_direction_valid_);
+    hold_teach_direction_pending_ = false;
+    if (reuse_direction) {
+      locked_direction_ = recorded_direction_;
+    } else if (pose_compensation_ready() && norm(latest_wrench_) >= hold_direction_lock_force_n_ &&
+      norm(filtered_wrench_) >= hold_direction_lock_force_n_ &&
+      normalize(filtered_wrench_, locked_direction_))
+    {
+      recorded_direction_ = locked_direction_;
+      recorded_direction_valid_ = true;
+      hold_forward_direction_valid_ = true;
+    } else {
+      search_requested_ = true;
+    }
+    hold_direction_ = direction;
+    hold_intent_at_ = pressed_at;
+    direction_locked_ = !search_requested_;
+    if (search_requested_) {
+      transition(TractionState::PRETENSION);
+    } else {
+      transition(direction > 0 ? TractionState::DIRECTION_LOCKED : TractionState::RELEASING);
+    }
+    if (!request_controller_start()) {
+      enter_fault("CARTESIAN_CONTROLLER_START_FAILED", "位置控制器不可用");
+    }
+  }
+
+  void check_hold_lease()
+  {
+    if (hold_direction_ == 0) {return;}
+    if (!fresh(hold_intent_at_, 0.20)) {
+      complete_motion("HOLD_INTENT_LOST");
+    } else if (!hold_driver_feedback_available() || !motion_feedback_fresh() || !live_joint() ||
+      !hold_force_available())
+    {
+      complete_motion("HOLD_FEEDBACK_LOST");
+    }
+  }
+
+  void publish_hold_velocity()
+  {
+    if (hold_direction_ == 0 || !direction_locked_ ||
+      controller_start_pending_ || controller_activation_confirming_)
+    {
+      publish_disabled();
+      return;
+    }
+    publish_command(
+      msg::TractionCommand::HOLD_JOG, locked_direction_ * hold_direction_, 0.0,
+      msg::TractionCommand::DIRECTION_CORRECTION_OFF, {}, hold_speed_mm_s_ / 1000.0);
   }
 
   void update_startup_calibration()
@@ -696,7 +1113,8 @@ private:
     if (calibrated_) {return;}
     std::string reason;
     if (!normal_stopped() || physical_teach_active_ || teach_exit_tare_pending_ ||
-      !readiness_check(reason) || !live_ee() || latest_joint_speed_norm_ > 0.02)
+      !readiness_check(reason) || !live_ee() || latest_joint_speed_norm_ > 0.02 ||
+      (hold_to_move_ && !hold_stationary()))
     {
       startup_baseline_samples_.clear();
       startup_baseline_started_ = {};
@@ -713,7 +1131,8 @@ private:
       startup_baseline_samples_.size() < 20) {return;}
     Vec3 mean{};
     for (const auto & sample : startup_baseline_samples_) {mean = mean + sample;}
-    apply_baseline(mean * (1.0 / startup_baseline_samples_.size()));
+    apply_baseline(pose_compensation_enabled_ ? Vec3{} :
+      mean * (1.0 / startup_baseline_samples_.size()));
     startup_baseline_samples_.clear();
   }
 
@@ -754,8 +1173,14 @@ private:
 
   void complete_motion(const std::string & reason)
   {
+    if (hold_to_move_) {
+      if (hold_direction_ != 0) {++hold_completion_count_;}
+      hold_direction_ = 0;
+      hold_armed_ = false;
+    }
     publish_disabled();
     request_controller_stop();
+    if (hold_to_move_ && state_machine_.state() == TractionState::FAULT) {return;}
     stop_reason_ = reason;
     transition(TractionState::COMPLETED);
     write_record_sample(now());
@@ -785,6 +1210,11 @@ private:
 
   void handle_unload(const std_srvs::srv::Trigger::Response::SharedPtr response)
   {
+    if (hold_to_move_) {
+      response->success = false;
+      response->message = "按住减力按钮或右踏板移动";
+      return;
+    }
     Vec3 direction;
     const bool have_direction = recorded_direction_valid_ ?
       normalize(recorded_direction_, direction) :
@@ -802,13 +1232,13 @@ private:
       response->message = "卸力需要已有牵引方向或最新受力方向，以及正常的实时反馈";
       return;
     }
-    if (norm(latest_wrench_) < unload_stop_force_n_ && state != TractionState::DRAGGING) {
+    if (norm(latest_wrench_) <= unload_stop_force_n_ && state != TractionState::DRAGGING) {
       if (state == TractionState::TRACTION || state == TractionState::POSITION_HOLD) {
-        complete_motion("UNLOAD_BELOW_5N");
+        complete_motion("UNLOAD_AT_OR_BELOW_1N");
         operation_mode_ = OperationMode::UNLOADING;
       }
       response->success = true;
-      response->message = "当前受力已低于5 N，无需卸力";
+      response->message = "当前受力已在1 N以内，无需卸力";
       return;
     }
     publish_disabled();
@@ -829,8 +1259,8 @@ private:
           try {
             const auto result = future.get();
             if (!result->success) {enter_fault("NATIVE_DRAG_STOP_FAILED", result->message); return;}
-            if (unload_handoff_cancelled_ || norm(latest_wrench_) < unload_stop_force_n_) {
-              stop_reason_ = unload_handoff_cancelled_ ? "UNLOAD_CANCELLED" : "UNLOAD_BELOW_5N";
+            if (unload_handoff_cancelled_ || norm(latest_wrench_) <= unload_stop_force_n_) {
+              stop_reason_ = unload_handoff_cancelled_ ? "UNLOAD_CANCELLED" : "UNLOAD_AT_OR_BELOW_1N";
               transition(TractionState::COMPLETED);
               write_record_sample(now());
               finalize_session();
@@ -848,21 +1278,33 @@ private:
       start_unload_motion(direction);
     }
     response->success = true;
-    response->message = "正在沿已记录方向减少张力，低于5 N后停止";
+    response->message = "正在沿已记录方向减少张力，达到1 N以内后停止";
   }
 
 
   void handle_start(const std_srvs::srv::Trigger::Response::SharedPtr response)
   {
+    if (hold_to_move_) {
+      response->success = false;
+      response->message = "按住加力按钮或左踏板移动";
+      return;
+    }
     if (operation_mode_ == OperationMode::UNLOADING) {handle_unload(response); return;}
     std::string reason;
-    if (!calibrated_ || !normal_stopped() || physical_teach_active_ ||
+    if (!calibrated_ || !normal_stopped() || physical_teach_active_ || teach_exit_tare_pending_ ||
       !readiness_check(reason) || !live_ee() ||
       controller_stop_count_ > 0 || controller_start_pending_ ||
       controller_activation_confirming_ || native_drag_stop_pending_)
     {
       response->success = false;
       response->message = "等待自动校准完成和实时反馈就绪后开始；无需重复校准";
+      return;
+    }
+    // Zero is a valid live reduction target, but must not start a new
+    // direction search (which deliberately pulls until contact is found).
+    if (operation_mode_ == OperationMode::POSITION_TRACTION && target_force_n_ <= 0.0) {
+      response->success = false;
+      response->message = "开始新牵引时目标力必须大于0 N";
       return;
     }
     begin_motion_record();
@@ -915,6 +1357,13 @@ private:
 
   void handle_stop(const std_srvs::srv::Trigger::Response::SharedPtr response)
   {
+    if (hold_to_move_) {
+      hold_armed_ = false;
+      if (hold_direction_ != 0) {complete_motion("HOLD_STOPPED");}
+      response->success = state_machine_.state() != TractionState::FAULT;
+      response->message = "加减力移动停止请求已处理";
+      return;
+    }
     const auto state = state_machine_.state();
     if (!is_motion_state(state) && state != TractionState::POSITION_HOLD &&
       !controller_start_pending_ && !controller_activation_confirming_)
@@ -944,7 +1393,7 @@ private:
           try {
             const auto result = future.get();
             if (!result->success) {enter_fault("NATIVE_DRAG_STOP_FAILED", result->message); return;}
-            stop_reason_ = "DRAG_COMPLETED";
+            stop_reason_ = teach_exit_tare_pending_ ? "PHYSICAL_TEACH_INTERRUPTED" : "DRAG_COMPLETED";
             transition(TractionState::COMPLETED);
             write_record_sample(now());
             finalize_session();
@@ -966,6 +1415,8 @@ private:
 
   void handle_emergency(const std_srvs::srv::Trigger::Response::SharedPtr response)
   {
+    hold_direction_ = 0;
+    hold_armed_ = false;
     if (state_machine_.state() != TractionState::EMERGENCY_STOP) {
       transition(TractionState::EMERGENCY_STOP);
     }
@@ -978,7 +1429,8 @@ private:
     response->message = "Emergency stop latched after the FR5 hardware stop request.";
   }
 
-  void handle_reset_fault(const std_srvs::srv::Trigger::Response::SharedPtr response)
+  void handle_reset_fault(
+    const std_srvs::srv::Trigger::Response::SharedPtr response, bool manual = true)
   {
     const auto state = state_machine_.state();
     const bool emergency_recovery = state == TractionState::EMERGENCY_STOP;
@@ -990,11 +1442,21 @@ private:
     if (controller_stop_count_ > 0 || native_drag_stop_pending_ ||
       !live_controller() || !live_hardware() || !live_wrench() || !live_joint() ||
       latest_joint_speed_norm_ > 0.02 ||
+      (hold_to_move_ && (!live_ee() || !hold_stationary())) ||
       std::abs(velocity_command_mps_) > 1e-9)
     {
       response->success = false;
       response->message =
         "Reset rejected: FR5 must be stationary and reporting fresh data.";
+      return;
+    }
+    if (hold_to_move_ && hold_stop_confirmation_required_) {
+      if (manual && age_seconds(hold_stop_last_retry_at_) >= hold_stop_response_timeout_s_) {
+        hold_stop_last_retry_at_ = std::chrono::steady_clock::now();
+        request_controller_stop();
+      }
+      response->success = false;
+      response->message = "Reset rejected: FR5 must be stationary and confirmed stopped.";
       return;
     }
     if (!transition(TractionState::READY)) {
@@ -1019,6 +1481,11 @@ private:
     const srv::SetTargetForce::Request::SharedPtr request,
     const srv::SetTargetForce::Response::SharedPtr response)
   {
+    if (hold_to_move_) {
+      response->success = false;
+      response->message = "按住位移模式不设置目标力";
+      return;
+    }
     if (operation_mode_ != OperationMode::POSITION_TRACTION) {
       response->success = false;
       response->message = "只有目标牵引使用目标力";
@@ -1077,6 +1544,11 @@ private:
     const srv::SetOperationMode::Request::SharedPtr request,
     const srv::SetOperationMode::Response::SharedPtr response)
   {
+    if (hold_to_move_) {
+      response->success = false;
+      response->message = "当前使用按住位移，示教请使用末端实体按钮";
+      return;
+    }
     if (request->mode < 1 || request->mode > srv::SetOperationMode::Request::UNLOADING) {
       response->success = false;
       response->message = "Unknown operation mode.";
@@ -1205,6 +1677,12 @@ private:
       "position_limited_velocity_mps,position_speed_limited,"
       "position_acceleration_limited,"
       "stop_reason\n";
+    if (hold_to_move_) {
+      record_stream_.flush();
+      if (!record_stream_) {
+        throw std::runtime_error("could not write traction record: " + session_record_path_);
+      }
+    }
     record_stream_ << std::setprecision(10);
     session_active_ = true;
     last_record_flush_at_ = session_start_at_;
@@ -1218,6 +1696,7 @@ private:
   Vec3 active_direction() const
   {
     if (direction_locked_) {return locked_direction_;}
+    if (hold_to_move_ && hold_forward_direction_valid_) {return recorded_direction_;}
     if (operation_mode_ == OperationMode::UNLOADING && recorded_direction_valid_) {
       return recorded_direction_;
     }
@@ -1346,7 +1825,8 @@ private:
     velocity_command_mps_ = 0.0;
   }
 
-  void enter_fault(const std::string & code, const std::string & reason)
+  void enter_fault(
+    const std::string & code, const std::string & reason, bool request_stop = true)
   {
     if (state_machine_.state() == TractionState::FAULT ||
       state_machine_.state() == TractionState::EMERGENCY_STOP ||
@@ -1356,9 +1836,11 @@ private:
     }
     fault_code_ = code;
     stop_reason_ = reason;
+    hold_direction_ = 0;
+    hold_armed_ = false;
     transition(TractionState::FAULT);
     publish_disabled();
-    request_controller_stop();
+    if (request_stop) {request_controller_stop();}
     // Preserve the terminal state and reason before finalize_session() closes
     // the detailed CSV stream.
     write_record_sample(now());
@@ -1368,6 +1850,16 @@ private:
 
   void request_controller_stop()
   {
+    if (hold_to_move_) {
+      hold_stop_confirmation_required_ = true;
+      if (hold_stop_request_id_) {return;}
+      if (hold_start_request_id_) {
+        // Ignore the reply to a canceled press while still sending a real
+        // stop on the same service client to close any accepted activation.
+        switch_client_->remove_pending_request(*hold_start_request_id_);
+        hold_start_request_id_.reset();
+      }
+    }
     ++motion_request_epoch_;
     native_drag_running_ = false;
     controller_activation_confirming_ = false;
@@ -1396,8 +1888,12 @@ private:
       return;
     }
     if (!switch_client_ || !switch_client_->service_is_ready()) {
-      RCLCPP_ERROR(
-        get_logger(), "Controller switch service is unavailable during software emergency stop.");
+      if (hold_to_move_) {
+        enter_fault("CARTESIAN_STOP_UNAVAILABLE", "伺服停止服务不可用", false);
+      } else {
+        RCLCPP_ERROR(
+          get_logger(), "Controller switch service is unavailable during software emergency stop.");
+      }
       return;
     }
     auto request = std::make_shared<controller_manager_msgs::srv::SwitchController::Request>();
@@ -1405,24 +1901,49 @@ private:
     request->strictness = controller_manager_msgs::srv::SwitchController::Request::BEST_EFFORT;
     request->start_asap = false;
     request->activate_asap = false;
-    ++controller_stop_count_;
     const auto epoch = motion_request_epoch_;
-    switch_client_->async_send_request(
-      request,
-      [this,
-      epoch](
-        rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedFuture future) {
-        --controller_stop_count_;
-        try {
-          if (!future.get()->ok && epoch == motion_request_epoch_) {
-            enter_fault("CARTESIAN_STOP_FAILED", "Cartesian stop could not be confirmed");
+    try {
+      const auto pending = switch_client_->async_send_request(
+        request,
+        [this, epoch](
+          rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedFuture future) {
+          --controller_stop_count_;
+          if (hold_to_move_) {hold_stop_request_id_.reset();}
+          if (epoch != motion_request_epoch_) {return;}
+          try {
+            if (future.get()->ok) {
+              hold_stop_confirmation_required_ = false;
+            } else {
+              enter_fault("CARTESIAN_STOP_FAILED", "未能确认伺服停止", !hold_to_move_);
+            }
+          } catch (const std::exception & error) {
+            enter_fault("CARTESIAN_STOP_EXCEPTION", error.what(), !hold_to_move_);
           }
-        } catch (const std::exception & error) {
-          if (epoch == motion_request_epoch_) {
-            enter_fault("CARTESIAN_STOP_EXCEPTION", error.what());
-          }
-        }
-      });
+        });
+      ++controller_stop_count_;
+      if (hold_to_move_) {
+        hold_stop_request_id_ = pending.request_id;
+        hold_stop_requested_at_ = std::chrono::steady_clock::now();
+      }
+    } catch (const std::exception & error) {
+      if (!hold_to_move_) {throw;}
+      enter_fault("CARTESIAN_STOP_EXCEPTION", error.what(), false);
+    }
+  }
+
+  void check_hold_stop_confirmation()
+  {
+    if (!hold_stop_request_id_ ||
+      age_seconds(hold_stop_requested_at_) <= hold_stop_response_timeout_s_)
+    {
+      return;
+    }
+    switch_client_->remove_pending_request(*hold_stop_request_id_);
+    hold_stop_request_id_.reset();
+    --controller_stop_count_;
+    // A discarded response is never proof of stop. Keep motion inhibited until
+    // the operator requests recovery and the driver confirms deactivation.
+    enter_fault("CARTESIAN_STOP_RESPONSE_TIMEOUT", "伺服停止未收到确认，请检查设备连接", false);
   }
 
   bool request_controller_start()
@@ -1445,23 +1966,37 @@ private:
     request->start_asap = true;
     request->activate_asap = true;
     controller_start_pending_ = true;
-    switch_client_->async_send_request(
-      request,
-      [this,
-      epoch](
-        rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedFuture future) {
-        if (epoch != motion_request_epoch_) {return;}
-        controller_start_pending_ = false;
-        try {
-          if (!future.get()->ok) {
-            enter_fault("CARTESIAN_CONTROLLER_START_FAILED", "Cartesian start rejected"); return;
+    try {
+      const auto pending = switch_client_->async_send_request(
+        request,
+        [this, epoch](
+          rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedFuture future) {
+          if (epoch != motion_request_epoch_) {return;}
+          controller_start_pending_ = false;
+          if (hold_to_move_) {hold_start_request_id_.reset();}
+          try {
+            if (!future.get()->ok) {
+              if (hold_to_move_ && live_hardware() && live_controller() &&
+                !hold_driver_feedback_available())
+              {
+                complete_motion("HOLD_FEEDBACK_LOST");
+              } else {
+                enter_fault("CARTESIAN_CONTROLLER_START_FAILED", "Cartesian start rejected");
+              }
+              return;
+            }
+            controller_activation_confirming_ = true;
+            controller_activation_started_at_ = now();
+          } catch (const std::exception & error) {
+            enter_fault("CARTESIAN_CONTROLLER_START_EXCEPTION", error.what());
           }
-          controller_activation_confirming_ = true;
-          controller_activation_started_at_ = now();
-        } catch (const std::exception & error) {
-          enter_fault("CARTESIAN_CONTROLLER_START_EXCEPTION", error.what());
-        }
-      });
+        });
+      if (hold_to_move_) {hold_start_request_id_ = pending.request_id;}
+    } catch (const std::exception & error) {
+      if (!hold_to_move_) {throw;}
+      enter_fault("CARTESIAN_CONTROLLER_START_EXCEPTION", error.what());
+      return false;
+    }
     return true;
   }
 
@@ -1579,6 +2114,7 @@ private:
     if (!tool_search_direction_valid_) {
       complete_motion("DIRECTION_SEARCH_ORIENTATION_UNAVAILABLE"); return;
     }
+    const double confirmation_force_n = direction_confirmation_force_n();
     if (search_contact_pending_) {
       publish_disabled();
       // A force spike during motion can be inertial, not rope tension.
@@ -1588,7 +2124,7 @@ private:
         norm(latest_ee_linear_velocity_) <= 0.002 &&
         norm(latest_ee_angular_velocity_) <= 0.02;
       if (contact_age >= 0.15 && stationary &&
-        norm(latest_wrench_) >= auto_direction_min_force_n_)
+        norm(latest_wrench_) >= confirmation_force_n)
       {
         if (search_contact_stable_started_.time_since_epoch().count() == 0) {
           search_contact_stable_started_ = std::chrono::steady_clock::now();
@@ -1605,6 +2141,7 @@ private:
             locked_direction_ = result.direction;
             recorded_direction_ = result.direction;
             recorded_direction_valid_ = true;
+            if (hold_to_move_) {hold_forward_direction_valid_ = true;}
             direction_locked_ = true;
             search_active_ = false;
             search_requested_ = false;
@@ -1623,7 +2160,7 @@ private:
         search_contact_samples_.clear();
       }
       if (contact_age >= 0.35 && stationary &&
-        norm(latest_wrench_) < auto_direction_min_force_n_)
+        norm(latest_wrench_) < confirmation_force_n)
       {
         // A transient spike stopped motion without establishing tension.
         // Continue the same search; never reset its deadline/travel origin.
@@ -1643,7 +2180,7 @@ private:
       }
       return;
     }
-    if (norm(latest_wrench_) >= auto_direction_min_force_n_) {
+    if (norm(latest_wrench_) >= confirmation_force_n) {
       publish_disabled();
       search_contact_pending_ = true;
       search_contact_started_steady_ = std::chrono::steady_clock::now();
@@ -1746,8 +2283,8 @@ private:
       publish_disabled(); return;
     }
     if (!motion_feedback_fresh()) {publish_disabled(); return;}
-    if (norm(latest_wrench_) < unload_stop_force_n_) {
-      complete_motion("UNLOAD_BELOW_5N"); return;
+    if (norm(latest_wrench_) <= unload_stop_force_n_) {
+      complete_motion("UNLOAD_AT_OR_BELOW_1N"); return;
     }
     if (!direction_locked_ || !finite(locked_direction_)) {
       enter_fault("UNLOAD_DIRECTION_UNAVAILABLE", "卸力方向不可用"); return;
@@ -1772,16 +2309,33 @@ private:
 
   void control_tick()
   {
+    using SteadyClock = std::chrono::steady_clock;
     const rclcpp::Time current_time = now();
+    const auto steady_tick = SteadyClock::now();
     const double monotonic_now_s = std::chrono::duration<double>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
+      steady_tick.time_since_epoch()).count();
     static rclcpp::Time previous_tick(0, 0, RCL_ROS_TIME);
+    static auto previous_steady_tick = SteadyClock::time_point{};
     double dt_s = 1.0 / control_rate_hz_;
-    if (previous_tick.nanoseconds() != 0 && current_time >= previous_tick) {
-      dt_s = (current_time - previous_tick).seconds();
+    double ros_dt_s = dt_s;
+    if (previous_tick.nanoseconds() != 0) {
+      ros_dt_s = (current_time - previous_tick).seconds();
+      if (!hold_to_move_ && ros_dt_s >= 0.0) {dt_s = ros_dt_s;}
+    }
+    if (hold_to_move_ && previous_steady_tick != SteadyClock::time_point{}) {
+      dt_s = std::chrono::duration<double>(steady_tick - previous_steady_tick).count();
     }
     previous_tick = current_time;
-    if (!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 0.25) {return;}
+    previous_steady_tick = steady_tick;
+    if (!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 0.25) {
+      if (hold_direction_ != 0) {
+        RCLCPP_WARN(
+          get_logger(), "Hold control loop delayed: steady %.3f s, ROS clock %.3f s.",
+          dt_s, ros_dt_s);
+        complete_motion("HOLD_CONTROL_STALL");
+      }
+      return;
+    }
     if (live_wrench()) {
       filtered_wrench_ = force_filter_.update(latest_wrench_, dt_s);
     }
@@ -1790,10 +2344,19 @@ private:
       std::string reason;
       if (readiness_check(reason) && live_ee()) {transition(TractionState::READY);}
     }
-    update_teach_drag_calibration();
+    if (hold_to_move_) {
+      update_hold_teach_direction();
+      update_hold_slack();
+    } else {
+      update_teach_drag_calibration();
+    }
     update_startup_calibration();
-    update_idle_direction();
+    if (!hold_to_move_) {update_idle_direction();}
     check_safety(monotonic_now_s);
+    if (hold_to_move_) {
+      check_hold_lease();
+      check_hold_stop_confirmation();
+    }
     if (controller_start_pending_ && age_seconds(controller_start_requested_steady_) > 20.0) {
       enter_fault("CONTROLLER_START_RESPONSE_TIMEOUT", "启动控制器未按时回应，请检查设备连接");
     }
@@ -1826,6 +2389,10 @@ private:
       case TractionState::PRETENSION: handle_pretension(dt_s); break;
       case TractionState::CALIBRATING: handle_calibration(current_time); break;
       case TractionState::TRACTION:
+        if (hold_to_move_) {
+          publish_hold_velocity();
+          break;
+        }
         if (!motion_feedback_fresh()) {
           position_reached_started_at_.reset();
           publish_disabled();
@@ -1865,7 +2432,13 @@ private:
         publish_disabled();
         update_native_drag_control();
         break;
-      case TractionState::RELEASING: handle_releasing(current_time); break;
+      case TractionState::RELEASING:
+        if (hold_to_move_) {
+          publish_hold_velocity();
+        } else {
+          handle_releasing(current_time);
+        }
+        break;
       case TractionState::INITIALIZING:
       case TractionState::READY:
       case TractionState::DIRECTION_LOCKED:
@@ -1961,7 +2534,13 @@ private:
   {
     if (!session_active_) {return;}
     const auto end_time = now();
-    if (record_stream_) {record_stream_.flush(); record_stream_.close();}
+    if (record_stream_.is_open()) {
+      record_stream_.close();
+      if (!record_stream_) {
+        RCLCPP_WARN(get_logger(), "Could not finish the traction record %s", session_id_.c_str());
+        record_stream_.clear();
+      }
+    }
     msg::TractionRecordSummary summary;
     summary.header.stamp = end_time;
     summary.header.frame_id = "base_link";
@@ -1969,7 +2548,7 @@ private:
     summary.operation_mode = static_cast<uint8_t>(operation_mode_);
     summary.start_time = to_builtin_time(session_start_at_);
     summary.end_time = to_builtin_time(end_time);
-    summary.target_force_n = target_force_n_;
+    summary.target_force_n = hold_to_move_ ? 0.0 : target_force_n_;
     summary.average_force_n = session_sample_count_ ==
       0 ? 0.0 : session_force_sum_ / session_sample_count_;
     summary.max_force_n = session_force_max_;
@@ -1979,9 +2558,10 @@ private:
     history_.summaries.push_back(summary);
     const auto sessions_path =
       (std::filesystem::path(data_directory_) / "sessions_multimode.csv").string();
-    const bool exists = std::filesystem::exists(sessions_path);
+    std::error_code index_error;
+    const bool exists = std::filesystem::exists(sessions_path, index_error);
     std::ofstream sessions(sessions_path, std::ios::out | std::ios::app);
-    if (sessions) {
+    if (!index_error && sessions) {
       if (!exists) {
         sessions <<
           "session_id,operation_mode,start_time,end_time,target_force_n,average_force_n,max_force_n,"
@@ -1997,6 +2577,10 @@ private:
                << summary.average_force_n << ',' << summary.max_force_n << ','
                << static_cast<int>(summary.final_state) << ',' << summary.stop_reason << ','
                << summary.record_path << '\n';
+      sessions.close();
+    }
+    if (index_error || !sessions) {
+      RCLCPP_WARN(get_logger(), "Could not save the session index for %s", session_id_.c_str());
     }
     session_active_ = false;
     publish_history();
@@ -2067,10 +2651,28 @@ private:
       live_controller() && live_hardware() && controller_stop_count_ == 0 &&
       !controller_start_pending_ && !controller_activation_confirming_ &&
       !native_drag_stop_pending_ && !physical_teach_active_ && !teach_exit_tare_pending_;
+    status.hold_to_move = hold_to_move_;
+    if (hold_to_move_) {
+      status.hold_direction = hold_direction_;
+      status.hold_completion_count = hold_completion_count_;
+      status.hold_speed_mm_s = hold_speed_mm_s_;
+      status.hold_slack_force_n = hold_slack_force_n_;
+      status.hold_direction_lock_force_n = hold_direction_lock_force_n_;
+      status.hold_rope_slack = hold_slack_since_ != std::chrono::steady_clock::time_point{} &&
+        age_seconds(hold_slack_since_) >= 0.20;
+      status.pose_compensation_enabled = pose_compensation_enabled_;
+      status.pose_compensation_supported = pose_compensation_ready();
+      status.hold_reverse_available = recorded_direction_valid_;
+      status.direction_locked = direction_locked_ || hold_forward_direction_valid_;
+      status.direction_available = status.direction_locked ||
+        (calibrated_ && hold_force_available() && motion_feedback_fresh() && !teach_exit_tare_pending_ &&
+        norm(filtered_wrench_) >= direction_confirmation_force_n());
+      status.ready = hold_ready();
+    }
     // The message exposes the operator-selected target, not the instantaneous
     // release/disabled command. This keeps READY/DIRECTION_LOCKED observable
     // without turning the target into zero between motion phases.
-    status.target_force_n = target_force_n_;
+    status.target_force_n = hold_to_move_ ? 0.0 : target_force_n_;
     status.target_force_max_n = target_force_max_n_;
     const auto metrics = current_metrics();
     // Before direction lock there is no valid axial projection yet. The
@@ -2122,7 +2724,7 @@ private:
       case TractionState::INITIALIZING: status.message = "正在连接 FR5、力传感器和牵引控制器"; break;
       case TractionState::READY:
         status.message = !calibrated_ ? "正在自动初始校准，请保持机械臂静止" :
-          (stop_reason_ == "DIRECTION_SEARCH_NO_FORCE" ? "低速搜索已结束但未达到3 N，请检查绳带后重试" :
+          (stop_reason_ == "DIRECTION_SEARCH_NO_FORCE" ? "低速搜索已结束但未达到锁向阈值，请检查绳带后重试" :
           (stop_reason_ == "DIRECTION_SEARCH_CONTACT_UNSTABLE" ? "搜索受力未保持稳定，已停止；请张紧绳带后重新开始" :
           (operation_mode_ == OperationMode::POSITION_TRACTION ?
           (latest_direction_valid_ ? "方向每2秒更新；点击开始后锁定" : "等待3 N以上施力；也可直接开始自动寻找方向") :
@@ -2135,14 +2737,17 @@ private:
         status.message = operation_mode_ == OperationMode::POSITION_TRACTION ?
           "目标牵引中，方向已锁定" : "牵引中";
         break;
-      case TractionState::RELEASING: status.message = "正在卸力，受力低于5 N后停止"; break;
+      case TractionState::RELEASING: status.message = "正在卸力，受力达到1 N以内后停止"; break;
       case TractionState::COMPLETED: status.message = "牵引完成"; break;
-      case TractionState::FAULT: status.message = "设备故障，请检查原因并恢复；无需重复校准"; break;
+      case TractionState::FAULT:
+        status.message = hold_to_move_ && hold_stop_confirmation_required_ ?
+          "伺服停止尚未确认，请检查设备后恢复" : "设备故障，请检查原因并恢复；无需重复校准";
+        break;
       case TractionState::EMERGENCY_STOP: status.message = "已急停并下使能；确认后点击急停恢复"; break;
       case TractionState::PRETENSION:
         status.message = search_contact_pending_ ?
           "搜索已停止，正在静止确认受力方向" :
-          "正在沿工具Z负方向平滑搜索，达到3 N或30厘米/5秒后停止";
+          "正在沿工具Z负方向平滑搜索，等待受力确认";
         break;
       case TractionState::DRAGGING:
         status.message = native_drag_stop_pending_ ?
@@ -2150,6 +2755,46 @@ private:
           (native_drag_running_ ? "省力拖拽中" : "正在等待原生拖拽接管");
         break;
       case TractionState::POSITION_HOLD: status.message = "已到位，机械臂保持当前位置"; break;
+    }
+    if (state_machine_.state() != TractionState::FAULT &&
+      state_machine_.state() != TractionState::EMERGENCY_STOP)
+    {
+      if (hold_to_move_) {
+        if (physical_teach_active_) {
+          status.message = "实体拖动示教中";
+        } else if (teach_exit_tare_pending_) {
+          status.message = "等待示教退出后的静止反馈";
+        } else if (hold_teach_direction_ambiguous_) {
+          status.message = "受力方向不稳定，等待确认牵引方向";
+        } else if (hold_teach_load_detected()) {
+          status.message = "正在确认拖拽后的牵引方向";
+        } else if (controller_stop_count_ > 0) {
+          status.message = "正在确认伺服停止";
+        } else if (!hold_force_available()) {
+          status.message = "等待新鲜力反馈";
+        } else if (!hold_driver_feedback_available()) {
+          status.message = "等待驱动实时反馈";
+        } else if (!switch_client_ || !switch_client_->service_is_ready()) {
+          status.message = "等待伺服控制服务";
+        } else if (hold_direction_ < 0) {
+          status.message = "减力移动中";
+        } else if (hold_direction_ > 0 && state_machine_.state() != TractionState::PRETENSION) {
+          status.message = state_machine_.state() == TractionState::TRACTION ?
+            "加力移动中" : "正在准备加力移动";
+        } else if (state_machine_.state() == TractionState::READY && !hold_stationary()) {
+          status.message = "等待机械臂停稳";
+        } else if (stop_reason_ == "HOLD_RECORD_UNAVAILABLE") {
+          status.message = "无法保存牵引记录，请检查存储后重试";
+        } else if (state_machine_.state() == TractionState::READY && calibrated_ &&
+          stop_reason_.rfind("DIRECTION_SEARCH_", 0) != 0)
+        {
+          status.message = "等待牵引";
+        }
+      } else if (physical_teach_active_) {
+        status.message = "拖动示教中，退出后自动重新校准";
+      } else if (teach_exit_tare_pending_) {
+        status.message = "拖动示教已退出，等待停止确认和静止反馈后重新校准";
+      }
     }
     status_publisher_->publish(status);
   }
@@ -2181,7 +2826,7 @@ private:
   double calibration_window_s_ = 1.0;
   int calibration_min_samples_ = 80;
   double calibration_max_angle_p95_deg_ = 15.0;
-  double target_force_min_n_ = 1.0;
+  double target_force_min_n_ = 0.0;
   double target_force_max_n_ = 100.0;
   double target_ramp_fast_nps_ = 12.0;
   double target_ramp_slow_nps_ = 1.5;
@@ -2194,13 +2839,13 @@ private:
   double direction_search_max_speed_mps_ = 0.12;
   double search_command_speed_mps_ = 0.0;
   double search_command_acceleration_mps2_ = 0.0;
-  double unload_stop_force_n_ = 5.0;
+  double unload_stop_force_n_ = 1.0;
   double unload_speed_mps_ = 0.020;
   double force_tolerance_n_ = 1.0;
   double force_deadband_n_ = 0.15;
   double release_timeout_s_ = 300.0;
-  double position_reached_tolerance_n_ = 2.5;
-  double position_reached_confirm_s_ = 1.5;
+  double position_reached_tolerance_n_ = 3.0;
+  double position_reached_confirm_s_ = 1.0;
   double wrench_timeout_s_ = 0.10;
   double ee_state_timeout_s_ = 0.20;
   double motion_pause_timeout_s_ = 0.10;
@@ -2234,6 +2879,34 @@ private:
 
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_;
   bool calibrated_ = false;
+  bool hold_to_move_ = false;
+  bool pose_compensation_enabled_ = false;
+  bool pose_compensation_supported_ = false;
+  std::chrono::steady_clock::time_point pose_compensation_at_{};
+  rclcpp::Subscription<msg::PoseCompensatedWrench>::SharedPtr pose_compensation_subscription_;
+  double hold_speed_mm_s_ = 50.0;
+  double hold_slack_force_n_ = 5.0;
+  double hold_direction_lock_force_n_ = 8.0;
+  uint64_t hold_completion_count_ = 0;
+  double hold_stop_response_timeout_s_ = 10.0;
+  bool hold_stop_confirmation_required_ = false;
+  std::optional<int64_t> hold_start_request_id_;
+  std::optional<int64_t> hold_stop_request_id_;
+  std::chrono::steady_clock::time_point hold_stop_requested_at_{};
+  std::chrono::steady_clock::time_point hold_stop_last_retry_at_{};
+  bool hold_armed_ = false;
+  bool hold_forward_direction_valid_ = false;
+  bool hold_driver_feedback_ready_ = false;
+  int8_t hold_direction_ = 0;
+  uint64_t hold_teach_sample_sequence_ = 0;
+  std::vector<Vec3> hold_teach_samples_;
+  std::chrono::steady_clock::time_point hold_teach_stationary_since_{};
+  std::chrono::steady_clock::time_point hold_teach_direction_started_{};
+  bool hold_teach_direction_ambiguous_ = false;
+  bool hold_teach_direction_pending_ = false;
+  std::chrono::steady_clock::time_point hold_slack_since_{};
+  std::chrono::steady_clock::time_point hold_driver_feedback_at_{};
+  std::chrono::steady_clock::time_point hold_intent_at_{};
   bool latest_direction_valid_ = false;
   bool recorded_direction_valid_ = false;
   bool tool_search_direction_valid_ = false;
@@ -2309,6 +2982,7 @@ private:
   bool teach_exit_tare_pending_ = false;
   bool native_drag_running_ = false;
   std::optional<Vec3> pending_teach_baseline_;
+  uint64_t pending_teach_wrench_sequence_ = 0;
   int64_t last_teach_drag_exit_stamp_ns_ = 0;
   bool position_reached_ = false;
   OperationMode operation_mode_ = OperationMode::ASSISTED_DRAG;
@@ -2342,6 +3016,9 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr health_subscription_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hardware_health_subscription_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr physical_teach_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Int8>::SharedPtr hold_intent_subscription_;
+  rclcpp::Subscription<msg::TimedHoldIntent>::SharedPtr timed_hold_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_feedback_subscription_;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr velocity_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr velocity_vector_subscription_;
   rclcpp::Subscription<msg::PositionControlDiagnostics>::SharedPtr

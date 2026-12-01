@@ -246,6 +246,15 @@ def test_failed_slow_command_keeps_hard_fault(monkeypatch, transport_error):
     assert False in driver.health_events
 
 
+def test_servo_transport_error_names_command_port_and_reopens_proxy(monkeypatch):
+    driver, _sdk, _clock = timing_driver(monkeypatch, delay=1.5, transport_error=True)
+    reopened = []
+    driver._reset_command_proxy = lambda: reopened.append(True)
+    with pytest.raises(RuntimeError, match=r"ServoCart mode 0 through port 20003 failed after 1\.500 s"):
+        driver._servo_cart(0, [0.0] * 6)
+    assert reopened == [True]
+
+
 def test_real_stop_failure_still_disables_robot(monkeypatch):
     driver, sdk, _clock = timing_driver(monkeypatch, code=14, stop_code=14)
     commands = []

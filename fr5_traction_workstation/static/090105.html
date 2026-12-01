@@ -80,19 +80,11 @@
     .image-fallback { color: #cbd5e1; text-align: center; line-height: 1.8; }
     .image-fallback strong { display: block; color: #fff; font-size: 26px; }
 
-    .curve-panel { flex: .95; padding: 0 12px 10px; min-height: 150px; }
-    .curve-panel .card-title { margin: 0 -12px 8px; padding-left: 14px; padding-right: 12px; font-size: 18px; }
-    .curve-title-right { display: flex; align-items: center; gap: 9px; font-size: 12px; font-weight: 500; }
-    .curve-legend { display: inline-flex; align-items: center; gap: 5px; color: #475569; white-space: nowrap; }
-    .curve-legend::before { content: ""; width: 28px; border-top: 3px solid var(--blue); }
-    .curve-legend.target::before { border-top-color: var(--green); border-top-style: dashed; }
-    #recordTimer { display: none; }
-    #forceCanvas { flex: 1; width: 100%; min-height: 0; border-radius: 10px; background: #f8fafc; border: 1px solid var(--line); }
-
     .operation-panel { flex: 1; min-height: 0; }
     .operation-title { flex: 0 0 48px; justify-content: flex-end; }
     .compact-status { display: flex; align-items: center; gap: 18px; font-size: 14px; font-weight: 600; }
     .compact-status-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .compact-status-item[hidden] { display: none; }
     .compact-status-item::before {
       content: ""; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor;
     }
@@ -101,91 +93,24 @@
     #workStatus.running, #directionState.following { color: #d97706; }
     #tensionState { color: #d97706; }
     #tensionState.tight { color: var(--green); }
-    .mode-section-title, .force-section-title {
-      color: var(--navy); font-size: 19px; font-weight: 800;
-      padding: 9px 20px 4px;
-    }
-    .mode-grid {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px;
-      padding: 5px 20px 8px;
-    }
-    .mode-state {
-      min-height: 84px; border: 2px solid #aebdce; border-radius: 12px; padding: 8px 14px;
-      background: #fff; color: #334155; font-size: clamp(23px, 1.5vw, 29px); font-weight: 900;
-      display: inline-flex; align-items: center; justify-content: center; gap: 14px;
-      line-height: 1; letter-spacing: .16em; text-indent: .16em; cursor: default;
-      box-shadow: 0 3px 8px rgba(15,23,42,.06); transition: .15s;
-    }
-    .mode-icon { width: 34px; height: 34px; flex: 0 0 34px; }
-    .mode-icon svg { display: block; width: 100%; height: 100%; }
-    .mode-state[data-mode="2"] { background: #eef6ff; border-color: #c4dafa; color: #173a68; }
-    .mode-state[data-mode="1"] { background: #f2f6fc; border-color: #c4d0e0; color: #173a68; }
-    .mode-state.active {
-      border-color: var(--blue); background: var(--blue); color: #fff;
-      box-shadow: 0 5px 14px rgba(59,130,246,.28);
-    }
     .force-adjustment {
-      flex: 1; min-height: 0; margin: 0 20px 4px; border: 0;
-      border-radius: 0; display: flex; flex-direction: column; overflow: hidden;
-      background: transparent;
+      flex: 1; min-height: 0; margin: 0 20px 12px;
+      display: flex; flex-direction: column; justify-content: center; gap: 25px;
     }
-    .force-section-title { padding: 7px 0 5px; border-bottom: 1px solid #dbe5f0; }
-    .force-control-body {
-      flex: 1; min-height: 0; display: grid; grid-template-rows: minmax(100px, 1fr) 70px minmax(96px, .9fr);
-      align-items: center; padding: 0 28px;
+    .force-number { display: flex; align-items: baseline; justify-content: center; color: #1455d9; }
+    .force-value { font-size: clamp(72px, 10vw, 144px); font-weight: 900; line-height: .9; }
+    .force-unit { font-size: clamp(34px, 3.8vw, 62px); font-weight: 900; margin-left: 10px; }
+    .force-bar {
+      display: block; appearance: none; border: 0; width: 100%; height: 32px;
+      border-radius: 18px; background: #dbe7f3; overflow: hidden;
     }
-    .force-metric { min-width: 0; text-align: center; }
-    .target-metric, .actual-metric {
-      display: flex; align-items: center; justify-content: center; gap: 24px;
-    }
-    .target-metric { align-self: end; }
-    .force-metric-label {
-      color: var(--navy); font-size: clamp(42px, 3.4vw, 58px); font-weight: 900;
-      line-height: .95; letter-spacing: .08em; transform: translateY(-2px);
-    }
-    .force-number { display: flex; align-items: baseline; justify-content: center; min-width: 0; }
-    .force-value-target, .actual-force-value {
-      color: #1455d9; font-size: clamp(104px, 8.6vw, 138px); font-weight: 900; line-height: .9;
-    }
-    .force-unit-target, .actual-force-unit {
-      font-size: clamp(46px, 3.8vw, 62px); font-weight: 900; margin-left: 10px;
-    }
-    .force-unit-target { color: #1455d9; }
-    .actual-force-value, .actual-force-unit { color: #079447; }
-    .slider-row {
-      display: grid; grid-template-columns: 52px minmax(0, 1fr) 66px; align-items: center;
-      gap: 12px;
-    }
-    .slider-bound { color: var(--navy); font-size: 28px; font-weight: 900; text-align: center; }
-    .force-slider {
-      width: 100%; height: 70px; margin: 0; appearance: none; background: transparent;
-      cursor: pointer; touch-action: pan-y;
-    }
-    .force-slider::-webkit-slider-runnable-track {
-      height: 32px; border-radius: 18px; background: linear-gradient(90deg, #267cf5 var(--slider-progress, 9%), #dbe7f3 var(--slider-progress, 9%));
-      box-shadow: inset 0 1px 3px rgba(15,23,42,.14);
-    }
-    .force-slider::-webkit-slider-thumb {
-      width: 64px; height: 64px; margin-top: -16px; appearance: none; border-radius: 50%;
-      background: #1769e8; border: 8px solid #fff; box-shadow: 0 4px 14px rgba(30,64,175,.42);
-    }
-    .force-slider::-moz-range-track { height: 32px; border-radius: 18px; background: #dbe7f3; }
-    .force-slider::-moz-range-progress { height: 32px; border-radius: 18px; background: #267cf5; }
-    .force-slider::-moz-range-thumb {
-      width: 56px; height: 56px; border-radius: 50%; background: #1769e8;
-      border: 8px solid #fff; box-shadow: 0 4px 14px rgba(30,64,175,.42);
-    }
-    .force-slider:disabled { cursor: not-allowed; filter: grayscale(.8); opacity: .45; }
-    .actual-metric {
-      align-self: start; border-top: 0; padding-top: 0;
-    }
+    .force-bar::-webkit-progress-bar { background: #dbe7f3; }
+    .force-bar::-webkit-progress-value { background: #267cf5; }
+    .force-bar::-moz-progress-bar { background: #267cf5; }
     .control-grid {
-      flex: 0 0 144px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      flex: 0 0 144px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px; min-width: 0; padding: 0 20px 16px;
     }
-    .action-slot { min-width: 0; min-height: 0; display: grid; }
-    .action-slot > .action-btn { grid-area: 1 / 1; width: 100%; height: 100%; }
-    .action-btn.slot-hidden { display: none; }
     .action-btn {
       min-width: 0; border: 0; border-radius: 14px; color: #fff;
       font-size: clamp(26px, 2.2vw, 36px); font-weight: 900;
@@ -195,10 +120,11 @@
     }
     .btn-icon { width: 46px; height: 46px; flex: 0 0 46px; }
     .btn-icon svg { display: block; width: 100%; height: 100%; }
-    .action-btn:active:not(:disabled) { transform: translateY(2px); }
-    .control-grid .action-slot:nth-child(1) > .action-btn { background: var(--green); color: #fff; }
-    .control-grid .action-slot:nth-child(2) > .action-btn { background: #ffd15a; color: #925c0b; }
-    .control-grid .action-slot:nth-child(3) > .action-btn { background: var(--red); color: #fff; }
+    .action-btn { touch-action: none; user-select: none; -webkit-touch-callout: none; }
+    .action-btn[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+    .action-btn.is-held { outline: 3px solid #174581; outline-offset: 2px; }
+    #increaseBtn { background: var(--green); color: #fff; }
+    #decreaseBtn { background: #ffd15a; color: #925c0b; }
     .nav-btn.recovery { background: #b45309; border-color: #fcd34d; }
     .nav-btn.slot-hidden { display: none; }
 
@@ -250,44 +176,26 @@
     }
     .toast.show { opacity: 1; }
 
-    @media (max-height: 820px) and (min-width: 1051px) {
-      .mode-section-title { padding-top: 6px; }
-      .mode-grid { padding-top: 3px; padding-bottom: 6px; }
-      .mode-state { min-height: 84px; font-size: 25px; }
-      .force-adjustment { margin: 0 16px 2px; }
-      .force-section-title { padding-top: 4px; padding-bottom: 4px; }
-      .force-control-body { grid-template-rows: minmax(96px, 1fr) 70px minmax(92px, .9fr); padding-bottom: 0; }
-      .force-metric-label { font-size: 48px; }
-      .force-value-target, .actual-metric .actual-force-value { font-size: 116px; }
-      .force-unit-target, .actual-metric .actual-force-unit { font-size: 52px; }
-      .action-btn { font-size: 30px; gap: 8px; }
-      .btn-icon { width: 40px; height: 40px; flex-basis: 40px; }
-      .control-grid { flex-basis: 136px; padding: 0 16px 12px; }
-    }
-
     @media (max-width: 1050px) {
-      .top-bar { padding: 0 12px; gap: 8px; }
-      .brand-group { gap: 6px; }
-      .brand-icon { width: 27px; height: 27px; flex-basis: 27px; }
+      .top-bar { padding: 0 10px; gap: 8px; }
       .top-bar h1 { font-size: 18px; }
-      .user-chip span:first-child { display: none; }
-      .nav-btn { padding: 7px 9px; font-size: 13px; }
-      .nav-icon { width: 16px; height: 16px; flex-basis: 16px; }
-      .main-container { grid-template-columns: minmax(280px, 34%) minmax(0, 1fr); gap: 9px; padding: 9px; }
-      .compact-status { gap: 8px; font-size: 12px; }
+      .top-right { gap: 6px; }
+      .user-chip { display: none; }
+      .nav-btn { padding: 8px; font-size: 13px; }
+      .main-container { grid-template-columns: minmax(190px, 34%) minmax(0, 1fr); gap: 9px; padding: 9px; }
+      .compact-status { gap: 8px; font-size: 12px; flex-wrap: wrap; justify-content: end; }
       .compact-status-label { display: none; }
       .state-value { font-size: 12px; }
-      .mode-grid { gap: 8px; padding: 4px 10px 6px; }
-      .mode-state { min-height: 48px; font-size: 20px; gap: 7px; letter-spacing: .08em; text-indent: .08em; }
-      .mode-icon { width: 24px; height: 24px; flex-basis: 24px; }
       .force-adjustment { margin: 0 10px 8px; }
-      .force-control-body { padding-left: 14px; padding-right: 14px; }
-      .force-metric-label, .actual-metric .force-metric-label { font-size: 34px; }
-      .force-value-target, .actual-metric .actual-force-value { font-size: 76px; }
-      .force-unit-target, .actual-metric .actual-force-unit { font-size: 34px; }
-      .control-grid { flex-basis: 120px; gap: 7px; padding: 0 10px 10px; }
-      .action-btn { font-size: 22px; gap: 6px; letter-spacing: 0; text-indent: 0; }
+      .control-grid { flex-basis: 100px; gap: 7px; padding: 0 10px 10px; }
+      .action-btn { font-size: 24px; gap: 6px; letter-spacing: 0; text-indent: 0; }
       .btn-icon { width: 32px; height: 32px; flex-basis: 32px; }
+    }
+    @media (max-width: 640px) {
+      .top-bar h1 { font-size: 15px; letter-spacing: 0; }
+      .brand-icon, .nav-icon { display: none; }
+      .main-container { grid-template-columns: 1fr; grid-template-rows: minmax(85px, 1fr) minmax(215px, 2fr); }
+      #robotViewer { min-height: 0; }
     }
   </style>
 </head>
@@ -305,9 +213,7 @@
       <div class="user-chip"><span id="currentUser">本机操作员</span><span class="role-tag" id="currentRole">本地操作</span></div>
       <button class="nav-btn recovery slot-hidden" id="recoverBtn" disabled title="确认实体保护已解除后恢复设备；恢复后不会自动开始"><span>恢复设备</span></button>
       <button class="nav-btn" id="prepareBtn" disabled title="仅在牵引带松弛且机械臂静止时重新校准"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="7"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5M9 12h6M12 9v6"/></svg></span><span>重新校准</span></button>
-      <button class="nav-btn" id="settingsBtn">
-        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.2 1.9 2.2.4 1.6-1.1 1.8 1.8-1.1 1.6.4 2.2L21 11v2l-2.9 1.2-.4 2.2 1.1 1.6-1.8 1.8-1.6-1.1-2.2.4L12 21l-1.2-1.9-2.2-.4L7 19.8l-1.8-1.8 1.1-1.6-.4-2.2L3 13v-2l2.9-1.2.4-2.2-1.1-1.6L7 4.2l1.6 1.1 2.2-.4L12 3z"/><circle cx="12" cy="12" r="3"/></svg></span><span>参数设置</span>
-      </button>
+      <button class="nav-btn" id="settingsBtn">参数设置</button>
       <button class="nav-btn" id="recordsBtn">
         <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v5h5M9 13h6M9 17h6M9 9h2"/></svg></span><span>牵引记录</span>
       </button>
@@ -323,69 +229,60 @@
           <div id="robotViewer" aria-label="FR5机械臂实时姿态"></div>
         </div>
       </div>
-      <div class="card curve-panel">
-        <div class="card-title">
-          <span>牵引力曲线（N）</span>
-          <span class="curve-title-right">
-            <span class="curve-legend">实时力</span>
-            <span class="curve-legend target">目标力</span>
-            <span id="recordTimer">未开始记录</span>
-          </span>
-        </div>
-        <canvas id="forceCanvas"></canvas>
-      </div>
     </section>
 
     <section class="right-area">
       <div class="card operation-panel">
         <div class="card-title operation-title">
           <div class="compact-status" aria-label="实时状态">
-            <span class="compact-status-item"><span class="compact-status-label">任务</span><strong class="state-value" id="workStatus">等待连接</strong></span>
-            <span class="compact-status-item"><span class="compact-status-label">牵引带</span><strong class="state-value" id="tensionState">松弛</strong></span>
-            <span class="compact-status-item"><span class="compact-status-label">方向</span><strong class="state-value" id="directionState">等待施力</strong></span>
+            <span class="compact-status-item"><span class="compact-status-label">任务</span><strong class="state-value" id="workStatus" role="status">等待设备连接</strong></span>
+            <span class="compact-status-item"><span class="compact-status-label">牵引带</span><strong class="state-value" id="tensionState">—</strong></span>
+            <span class="compact-status-item" id="forceCoverage" hidden></span>
+            <span class="compact-status-item"><span class="compact-status-label">方向</span><strong class="state-value" id="directionState">待确认</strong></span>
+            <span class="compact-status-item" id="pedalStatus" hidden></span>
           </div>
         </div>
-        <div class="mode-section-title">当前状态</div>
-        <div class="mode-grid" aria-label="当前工作状态">
-          <div class="mode-state active" data-mode="2"><span class="mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 11V6a1.5 1.5 0 0 1 3 0v4M10 10V4.8a1.5 1.5 0 0 1 3 0V10M13 10V6a1.5 1.5 0 0 1 3 0v5M16 11V8.5a1.5 1.5 0 0 1 3 0v5.2c0 4-2.8 6.3-6.4 6.3H10c-2.2 0-3.5-1-4.5-2.7L3.4 13a1.5 1.5 0 0 1 2.6-1.5L7 13.2"/></svg></span><span>拖拽</span></div>
-          <div class="mode-state" data-mode="1"><span class="mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M8 7l4-4 4 4M8 17l4 4 4-4"/></svg></span><span>牵引</span></div>
-          <div class="mode-state" data-mode="3"><span class="mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l2-6 4 12 2-6h7"/></svg></span><span>卸力</span></div>
-        </div>
-        <div class="force-adjustment">
-          <div class="force-section-title">牵引力调节</div>
-          <div class="force-control-body">
-            <div class="force-metric target-metric">
-              <div class="force-metric-label">目标</div>
-              <div class="force-number"><strong class="force-value-target" id="targetForceDisplay">10</strong><span class="force-unit-target">N</span></div>
-            </div>
-            <div class="slider-row">
-              <span class="slider-bound">1</span>
-              <input class="force-slider" id="targetForceVal" type="range" min="1" max="100" step="1" value="10" aria-label="目标牵引力">
-              <span class="slider-bound" id="sliderMaximum">100</span>
-            </div>
-            <div class="actual-metric">
-              <div class="force-metric-label">当前</div>
-              <div class="force-number"><strong class="actual-force-value" id="actualForceVal">0.0</strong><span class="actual-force-unit">N</span></div>
-            </div>
-          </div>
+        <div class="force-adjustment" aria-label="实际牵引力">
+          <div class="force-number"><strong class="force-value" id="actualForceVal">0.0</strong><span class="force-unit">N</span></div>
+          <progress class="force-bar" id="actualForceBar" max="100" value="0" aria-label="实际牵引力"></progress>
         </div>
         <div class="control-grid" aria-label="牵引控制">
-          <div class="action-slot">
-            <button class="action-btn start slot-hidden" id="enterDragBtn" disabled><span class="btn-label">进入拖拽</span></button>
-            <button class="action-btn start" id="startBtn" disabled><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.8a1 1 0 0 1 1.5-.86l10.4 7.2a1 1 0 0 1 0 1.72l-10.4 7.2A1 1 0 0 1 7 19.2z"/></svg></span><span class="btn-label" id="startLabel">开始拖拽</span></button>
-            <button class="action-btn stop slot-hidden" id="stopBtn" disabled><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg></span><span class="btn-label" id="stopLabel">结束拖拽</span></button>
-          </div>
-          <div class="action-slot">
-            <button class="action-btn start" id="enterModeBtn" disabled><span class="btn-label" id="enterModeLabel">进入牵引</span></button>
-          </div>
-          <div class="action-slot">
-            <button class="action-btn unload" id="unloadBtn" disabled title="沿已记录方向减力，低于5N停止"><span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M7 16l5 5 5-5M5 8h14"/></svg></span><span class="btn-label">卸力</span></button>
-          </div>
+          <button class="action-btn" id="increaseBtn" type="button" aria-disabled="true" aria-pressed="false">
+            <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+            <span>加力</span>
+          </button>
+          <button class="action-btn" id="decreaseBtn" type="button" aria-disabled="true" aria-pressed="false">
+            <span class="btn-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg></span>
+            <span>减力</span>
+          </button>
         </div>
       </div>
     </section>
   </main>
 
+  <div class="modal-mask hidden" id="settingsModal">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-header"><h2 id="settingsTitle">参数设置</h2><button class="close-btn" type="button" data-close="settingsModal" aria-label="关闭">×</button></div>
+      <form class="modal-body" id="speedForm">
+        <div class="form-item">
+          <label for="holdSpeed">加减力速度（mm/s）</label>
+          <input type="number" id="holdSpeed" min="1" max="50" step="any" required>
+          <p class="permission-note">范围 1–50 mm/s。加力和减力共用，锁定方向后生效。</p>
+        </div>
+        <div class="form-item">
+          <label for="holdSlackForce">松绳阈值（N）</label>
+          <input type="number" id="holdSlackForce" min="0" step="any" required>
+        </div>
+        <div class="form-item">
+          <label for="holdDirectionLockForce">锁向阈值（N）</label>
+          <input type="number" id="holdDirectionLockForce" min="0" step="any" required>
+          <p class="permission-note">搜索达到锁向阈值时暂停确认。锁向阈值必须大于松绳阈值。</p>
+        </div>
+        <p class="error-tip" id="speedError" role="status"></p>
+        <div class="modal-actions"><button class="primary-btn" id="saveSpeedBtn" type="submit">保存</button></div>
+      </form>
+    </section>
+  </div>
   <div class="modal-mask hidden" id="recordsModal">
     <div class="modal">
       <div class="modal-header"><h2>牵引记录</h2><button class="close-btn" data-close="recordsModal">×</button></div>
@@ -395,20 +292,8 @@
           <div class="toolbar-right"><button class="secondary-btn" id="exportBtn">导出全部摘要</button></div>
         </div>
         <div class="table-wrap">
-          <table><thead><tr><th>记录编号</th><th>模式</th><th>开始时间</th><th>结束时间</th><th>操作人员</th><th>角色</th><th>目标力(N)</th><th>平均力(N)</th><th>最大力(N)</th><th>状态</th><th>原因</th><th>导出</th></tr></thead><tbody id="recordsBody"></tbody></table>
+          <table><thead><tr><th>记录编号</th><th>模式</th><th>开始时间</th><th>结束时间</th><th>操作人员</th><th>角色</th><th>平均力(N)</th><th>最大力(N)</th><th>状态</th><th>原因</th><th>导出</th></tr></thead><tbody id="recordsBody"></tbody></table>
         </div>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-mask hidden" id="settingsModal">
-    <div class="modal small">
-      <div class="modal-header"><h2>牵引参数设置</h2><button class="close-btn" data-close="settingsModal">×</button></div>
-      <div class="modal-body">
-        <div class="form-item"><label>默认目标牵引力（N）</label><input id="settingTarget" type="number" min="1" max="100" step="1"></div>
-        <div class="form-item"><label>目标力调节上限（N）</label><input id="settingForceLimit" type="number" min="1" step="1" value="100"></div>
-        <button class="primary-btn" id="saveSettingsBtn">保存参数</button>
-
       </div>
     </div>
   </div>
@@ -437,11 +322,7 @@
     }
   </script>
   <script type="module" src="/assets/robot_viewer.js?v=20260922-tool-mount-correction"></script>
-<script type="text/plain" id="legacyLogic">
-    Legacy traction logic is intentionally disabled. The active compatibility page
-    uses /api/traction/* and the ROS2 traction manager; it does not simulate force,
-    persist traction records in the browser, or issue robot SDK commands.
-  </script>
-  <script src="/assets/090105.js?v=ungated-drag-colors-20261028"></script>
+  <script src="/assets/foot_pedal.js?v=hold-continuity"></script>
+  <script src="/assets/090105.js?v=hold-thresholds"></script>
 </body>
 </html>

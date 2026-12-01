@@ -15,7 +15,8 @@ enum class ControlMode : unsigned char
   DRAGGING = 4,
   POSITIONING = 5,
   UNLOADING = 6,
-  DIRECTION_SEARCH = 7
+  DIRECTION_SEARCH = 7,
+  HOLD_JOG = 8
 };
 
 struct ControllerOutput

@@ -5,6 +5,7 @@ import inspect
 import json
 import math
 import os
+import select
 import sys
 import threading
 import time
@@ -16,11 +17,11 @@ import rclpy
 from controller_manager_msgs.srv import SwitchController
 from fairino_msgs.msg import PoseTwist
 from fr_traction.msg import TractionCommand
-from geometry_msgs.msg import Twist, TwistStamped, WrenchStamped
+from geometry_msgs.msg import Twist, TwistStamped, Vector3, Wrench, WrenchStamped
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Int8
 from std_srvs.srv import Trigger
 
 
@@ -76,13 +77,43 @@ class _TimeoutTransport(xmlrpc.client.Transport):
     def __init__(self, timeout_s):
         super().__init__()
         self._timeout_s = timeout_s
+        self.stage = "idle"
 
     def make_connection(self, host):
         connection = super().make_connection(host)
+        if connection.sock is not None:
+            # An idle HTTP socket is writable even after its peer sent FIN.
+            # An idle readable socket has EOF or unsolicited data. Retire it
+            # before sending a new command, without replaying any request.
+            if select.select([connection.sock], [], [], 0)[0]:
+                self.close()
+                connection = super().make_connection(host)
         connection.timeout = self._timeout_s
         if connection.sock is not None:
             connection.sock.settimeout(self._timeout_s)
         return connection
+
+    def request(self, host, handler, request_body, verbose=False):
+        # A disconnect can happen after the controller accepted a command.
+        # Leave retry decisions to the driver, especially for motion commands.
+        self.stage = "connect/send"
+        return self.single_request(host, handler, request_body, verbose)
+
+    def send_request(self, host, handler, request_body, verbose):
+        connection = super().send_request(host, handler, request_body, verbose)
+        self.stage = "response headers"
+        return connection
+
+    def parse_response(self, response):
+        self.stage = "response body"
+        return super().parse_response(response)
+
+
+# Kept as a numeric fallback for the driver-only tests using the previous
+# installed ROS message. The rebuilt interface defines this exact constant.
+_HOLD_JOG = getattr(TractionCommand, "HOLD_JOG", 8)
+_HOLD_MOTION_MODES = (_HOLD_JOG, TractionCommand.DIRECTION_SEARCH)
+_HOLD_INTENT_MAX_AGE_S = 0.20
 
 
 class Fr5DirectDriver(Node):
@@ -143,6 +174,7 @@ class Fr5DirectDriver(Node):
         self._max_servo_tracking_error_mm = self._bounded_positive_parameter(
             "max_servo_tracking_error_mm", 5.0, 10.0
         )
+        self._hold_to_move = bool(self.declare_parameter("hold_to_move", False).value)
         # Keep the historical, physically calibrated base displacement sign
         # explicit at the SDK boundary so the force controller's physical
         # direction remains the same as the direction shown in base_link.
@@ -215,7 +247,7 @@ class Fr5DirectDriver(Node):
         )
         # The SDK's native drag thresholds refer to its own force processing,
         # not the raw ft_sensor_data stream or the manager's software tare.
-        # Use the vendor's recommended lower translational threshold (5 N).
+        # Use the vendor's calibrated native drag thresholds (5 N / 5 Nm).
         self._native_drag_threshold = self._six_finite_parameter(
             "native_drag_threshold", [5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
         )
@@ -296,14 +328,36 @@ class Fr5DirectDriver(Node):
         self._reset_command_proxy()
 
         self._joint_pub = self.create_publisher(JointState, "/joint_states", 10)
+        self._manual_handoff_pub = self.create_publisher(
+            Int8, "/controller_manager/manual_handoff_status",
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self._manual_handoff_pub.publish(Int8(data=0))
+        self._robot_mode_pub = self.create_publisher(Int8, "/controller_manager/robot_mode", 1)
         self._wrench_pub = self.create_publisher(
             WrenchStamped, "/controller_manager/wrench", 10
         )
+        profile = self.declare_parameter("pose_wrench_profile", "").value
+        self._pose_wrench_model = None
+        if profile:
+            from fr_traction.msg import PoseCompensatedWrench
+            from pose_wrench_compensation import PoseWrenchCompensation
+
+            self._pose_wrench_model = PoseWrenchCompensation(profile)
+            self._pose_wrench_message_type = PoseCompensatedWrench
+            self._pose_wrench_pub = self.create_publisher(
+                PoseCompensatedWrench, "/controller_manager/pose_compensated_wrench", 10
+            )
+            self.get_logger().info(f"Pose wrench compensation loaded: {profile}")
         self._teach_drag_exit_pub = self.create_publisher(
             WrenchStamped, "/controller_manager/teach_drag_exit_wrench", 10
         )
         self._teach_drag_seen = False
         self._teach_drag_ignore_until_clear = False
+        self._teach_drag_motion_blocked = False
+        self._native_physical_teach_confirmed = False
+        self._last_teach_probe_at = 0.0
+        self._teach_probe_warned = False
         self._ee_pub = self.create_publisher(
             PoseTwist, "/controller_manager/ee_state", 10
         )
@@ -319,6 +373,24 @@ class Fr5DirectDriver(Node):
             Bool, "/controller_manager/physical_teach_drag_active", health_qos
         )
         self._physical_teach_reported = None
+        if self._hold_to_move:
+            self._hold_feedback_pub = self.create_publisher(
+                Bool, "/controller_manager/hold_feedback_ready", 10
+            )
+            if self.declare_parameter("local_timed_hold_intent", False).value:
+                from fr_traction.msg import TimedHoldIntent
+
+                self.create_subscription(
+                    TimedHoldIntent, "/traction/local_hold_intent", self._on_local_hold_intent, 1
+                )
+            else:
+                self.create_subscription(Int8, "/traction/hold_intent", self._on_hold_intent, 1)
+            self._hold_next_status_at = 0.0
+            self._hold_joint_frame = None
+            self._hold_intent_direction = 0
+            self._hold_intent_at = 0.0
+            self._hold_input_armed = False
+            self._hold_feedback_interrupted = False
         self.create_subscription(
             TwistStamped,
             "/controller_manager/command_cart_vel_stamped",
@@ -404,6 +476,11 @@ class Fr5DirectDriver(Node):
         self._motion_statistics_max_rpc_s = 0.0
         self._servo_enabled = False
         self._servo_cleanup_pending = False
+        self._fault_manual_handoff_pending = False
+        self._manual_retry_at = None
+        self._manual_retry_delay_s = 2.0
+        self._manual_retry_confirm_after = 0.0
+        self._servo_stop_failed = False
         self._motion_recovery_generation = 0
         self._motion_recovery_active = False
         self._motion_recovery_velocity = [0.0, 0.0, 0.0]
@@ -436,6 +513,7 @@ class Fr5DirectDriver(Node):
         self._hardware_emergency_latched = False
         self._last_tick = time.monotonic()
         self._feedback_stop_event = threading.Event()
+        self._feedback_fault_stop_requested = threading.Event()
         self._feedback_thread = threading.Thread(
             target=self._feedback_loop, name="fr5-feedback", daemon=True
         )
@@ -453,6 +531,7 @@ class Fr5DirectDriver(Node):
             if self._stop_native_drag_best_effort("driver startup") != 0:
                 self._disable_after_failed_native_stop("driver startup")
                 raise RuntimeError("FR5 native force drag remained active at startup")
+        self._feedback_started_at = time.monotonic()
         self._publish_health(True)
         self._feedback_thread.start()
         self.get_logger().info(
@@ -481,16 +560,79 @@ class Fr5DirectDriver(Node):
         message.data = self._healthy
         self._health_pub.publish(message)
 
-    def _reset_command_proxy(self, timeout_s=None):
-        timeout_s = self._command_rpc_timeout_s if timeout_s is None else timeout_s
-        self._robot.robot = xmlrpc.client.ServerProxy(
-            f"http://{self._robot_ip}:20003",
-            transport=_TimeoutTransport(timeout_s),
+    def _on_hold_intent(self, message):
+        direction = int(message.data)
+        if direction not in (-1, 0, 1):
+            direction = 0
+        now = time.monotonic()
+        if self._hold_intent_direction != 0 and (
+            now - self._hold_intent_at > _HOLD_INTENT_MAX_AGE_S
+            or direction not in (0, self._hold_intent_direction)
+        ):
+            self._hold_input_armed = False
+        if direction != self._hold_intent_direction:
+            self._twist = Twist()
+            self._last_command_at = 0.0
+            self._velocity_epoch_ns = self.get_clock().now().nanoseconds
+        if direction == 0:
+            self._hold_input_armed = True
+        self._hold_intent_direction = direction
+        self._hold_intent_at = now
+
+    def _on_local_hold_intent(self, message):
+        age_ns = time.monotonic_ns() - message.monotonic_ns
+        if message.data and not 0 <= age_ns <= int(_HOLD_INTENT_MAX_AGE_S * 1e9):
+            return
+        if (message.data and message.data == self._hold_intent_direction
+                and self._hold_input_armed and self._motion_recovery_active
+                and not self._hold_feedback_interrupted):
+            # The motion executor may have been busy with a successful RPC.
+            # A fresh local input is required before the bounded ramp resumes.
+            self._hold_intent_at = time.monotonic()
+        self._on_hold_intent(message)
+
+    def _hold_intent_live(self, now):
+        if now - self._hold_intent_at > _HOLD_INTENT_MAX_AGE_S:
+            # Require a release after the loss of a held stream.
+            self._hold_input_armed = False
+        return self._hold_input_armed and self._hold_intent_direction != 0
+
+    def _hold_feedback(self, now):
+        frame = self._hold_joint_frame
+        if frame is None or not 0.0 <= now - frame[0] <= self._command_timeout:
+            return None
+        if not all(math.isfinite(value) for values in frame[1:] for value in values):
+            return None
+        return frame
+
+    def _hold_feedback_ready(self, now):
+        return (
+            not self._hold_feedback_interrupted and not self._hardware_fault_latched
+            and not self._hardware_emergency_latched and self._hold_feedback(now) is not None
         )
 
-    def _end_servo(self, context):
+    def _publish_hold_feedback(self, now):
+        if now >= self._hold_next_status_at:
+            self._hold_next_status_at = now + 0.05
+            self._hold_feedback_pub.publish(Bool(data=self._hold_feedback_ready(now)))
+            state = self._last_realtime_state
+            if state is not None:
+                self._robot_mode_pub.publish(Int8(data=int(state.robot_mode)))
+
+    def _reset_command_proxy(self, timeout_s=None):
+        timeout_s = self._command_rpc_timeout_s if timeout_s is None else timeout_s
+        old_transport = getattr(self, "_command_transport", None)
+        if old_transport is not None:
+            old_transport.close()
+        self._command_transport = _TimeoutTransport(timeout_s)
+        self._robot.robot = xmlrpc.client.ServerProxy(
+            f"http://{self._robot_ip}:20003",
+            transport=self._command_transport,
+        )
+
+    def _end_servo(self, context, attempts=2):
         """End servo mode with one fresh-connection retry and bounded latency."""
-        for attempt in range(2):
+        for attempt in range(attempts):
             try:
                 code = self._robot.ServoMoveEnd()
             except Exception as error:  # noqa: BLE001 - vendor transport exceptions vary.
@@ -501,21 +643,24 @@ class Fr5DirectDriver(Node):
                 continue
             if code == 0:
                 self._servo_cleanup_pending = False
+                self._servo_stop_failed = False
                 self._motion_statistics_since = 0.0
                 return 0
             self.get_logger().warning(
                 f"ServoMoveEnd during {context} returned {code} on attempt {attempt + 1}."
             )
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 self._reset_command_proxy()
         return -4
 
     def _disable_after_failed_servo_stop(self, context):
         """Remove robot enable when the controller did not confirm servo OFF."""
+        retry_manual = getattr(self, "_hold_to_move", False) and not self._hardware_emergency_latched
         self._twist = Twist()
         self._last_command_at = 0.0
         self._servo_enabled = False
         self._servo_cleanup_pending = True
+        self._servo_stop_failed = True
         self._hardware_fault_latched = True
         self._hardware_emergency_latched = True
         stop_code, _ = self._run_hardware_command("StopMotion")
@@ -525,6 +670,23 @@ class Fr5DirectDriver(Node):
             f"Servo stop during {context} was unconfirmed; "
             f"StopMotion result: {stop_code}, RobotEnable(0) result: {disable_code}."
         )
+        if retry_manual:
+            Fr5DirectDriver._schedule_manual_retry(self)
+
+    def _stop_hold_on_invalid_feedback(self):
+        # Keep the local stop visible until the manager confirms deactivation.
+        self._hold_feedback_interrupted = True
+        self._hold_feedback_pub.publish(Bool(data=False))
+        self._hold_input_armed = False
+        self._twist = Twist()
+        self._last_command_at = 0.0
+        self._cartesian_target_pose = None
+        context = "hold motion lost fresh feedback"
+        if self._end_servo(context) != 0:
+            self._disable_after_failed_servo_stop(context)
+        else:
+            self._servo_enabled = False
+            Fr5DirectDriver._schedule_manual_retry(self)
 
     def _on_stamped_twist(self, message):
         # ROS can deliver queued samples after an XML-RPC call returns. A
@@ -576,6 +738,12 @@ class Fr5DirectDriver(Node):
             > self._command_timeout
         ):
             return
+        hold = getattr(self, "_hold_to_move", False)
+        if hold and message.mode not in (*_HOLD_MOTION_MODES, TractionCommand.DISABLED):
+            self._twist = Twist()
+            self._last_command_at = 0.0
+            self._traction_mode = TractionCommand.DISABLED
+            return
         if message.mode in (
             TractionCommand.DISABLED,
             TractionCommand.PRETENSION,
@@ -585,6 +753,7 @@ class Fr5DirectDriver(Node):
             TractionCommand.POSITIONING,
             TractionCommand.UNLOADING,
             TractionCommand.DIRECTION_SEARCH,
+            _HOLD_JOG,
         ):
             if message.mode != self._traction_mode:
                 self._cartesian_target_pose = None
@@ -617,6 +786,18 @@ class Fr5DirectDriver(Node):
 
     def _on_switch(self, request, response):
         activate, deactivate = self._switch_lists(request)
+        hold = getattr(self, "_hold_to_move", False)
+        if hold and "cartesian_velocity_controller" in activate and not self._hold_feedback_ready(
+            time.monotonic()
+        ):
+            response.ok = False
+            return response
+        if "cartesian_velocity_controller" in activate and (
+            getattr(self, "_physical_teach_reported", False)
+            or int(getattr(self._robot.robot_state_pkg, "robot_state", 1)) == 4
+        ):
+            response.ok = False
+            return response
         if "cartesian_velocity_controller" in activate and (
             self._return_active
             or self._auto_tension_active
@@ -627,38 +808,65 @@ class Fr5DirectDriver(Node):
         ):
             response.ok = False
             return response
-        if "cartesian_velocity_controller" in deactivate and (
-            self._servo_enabled or self._servo_cleanup_pending
-        ):
-            code = self._end_servo("controller deactivation")
-            if code != 0:
+        if "cartesian_velocity_controller" in deactivate:
+            if hold and getattr(self, "_servo_stop_failed", False):
+                # The driver's stop and fallback have already failed. A queued
+                # manager request must report that result, not spend a second
+                # retry budget. Explicit hardware recovery can still end servo.
+                response.ok = False
+                return response
+            stop_needed = self._servo_enabled or self._servo_cleanup_pending
+            if stop_needed and self._end_servo("controller deactivation") != 0:
                 # The controller did not confirm ServoMoveEnd. Do not keep
                 # streaming Cartesian commands or report a clean stop.
                 self._disable_after_failed_servo_stop("controller deactivation")
                 response.ok = False
                 return response
             self._servo_enabled = False
+            if hold and self._hold_feedback_interrupted:
+                self._hold_feedback_interrupted = False
+                self._hold_feedback_pub.publish(
+                    Bool(data=self._hold_feedback_ready(time.monotonic()))
+                )
             self._return_active = False
             self._return_target_pose = None
             self._auto_tension_active = False
+            if hold and stop_needed and "cartesian_velocity_controller" not in activate:
+                if self._restore_manual_after_hold_stop() is False and not self._hardware_emergency_latched:
+                    Fr5DirectDriver._schedule_manual_retry(self)
         if "cartesian_velocity_controller" in activate and not self._servo_enabled:
             mode_error = self._ensure_enabled_for_motion(0)
             if mode_error is not None:
                 self.get_logger().error(mode_error)
+                if hold:
+                    Fr5DirectDriver._schedule_manual_retry(self)
                 response.ok = False
                 return response
+            self._manual_retry_at = None
+            Fr5DirectDriver._report_manual_handoff(self, 0)
+            # The cabinet may accept the request even when its reply is lost.
+            self._servo_cleanup_pending = True
             try:
                 code = self._robot.ServoMoveStart()
             except Exception as error:  # noqa: BLE001 - always return a ROS response.
                 self.get_logger().error(f"ServoMoveStart failed: {error}")
                 self._reset_command_proxy()
+                context = "unconfirmed ServoMoveStart"
+                if self._end_servo(context) != 0:
+                    self._disable_after_failed_servo_stop(context)
+                elif hold:
+                    Fr5DirectDriver._schedule_manual_retry(self)
                 response.ok = False
                 return response
             if code != 0:
+                self._servo_cleanup_pending = False
+                self.get_logger().error(f"ServoMoveStart returned {code}.")
+                if hold:
+                    Fr5DirectDriver._schedule_manual_retry(self)
                 response.ok = False
                 return response
             self._servo_enabled = True
-            self._servo_cleanup_pending = True
+            self._teach_drag_motion_blocked = False
             self._motion_recovery_active = False
             self._motion_recovery_velocity = [0.0, 0.0, 0.0]
             # This is the exact pose before the Cartesian force loop takes
@@ -841,6 +1049,10 @@ class Fr5DirectDriver(Node):
         )
 
     def _on_native_drag_start(self, _request, response):
+        if getattr(self, "_hold_to_move", False):
+            response.success = False
+            response.message = "Use physical drag teaching in hold-to-move mode."
+            return response
         if (not self._native_drag_active and
                 int(getattr(self._robot.robot_state_pkg, "robot_state", 1)) == 4):
             response.success = False
@@ -1037,6 +1249,96 @@ class Fr5DirectDriver(Node):
             time.sleep(0.05)
         return f"FR5 did not confirm Mode({mode}) from realtime feedback."
 
+    def _restore_manual_after_hold_stop(self, allow_latched_fault=False):
+        """Return control to the operator after a confirmed Cartesian stop."""
+        stopped_at = time.monotonic()
+        while time.monotonic() - stopped_at < 1.0:
+            if self._hardware_emergency_latched or (
+                self._hardware_fault_latched and not allow_latched_fault
+            ):
+                return False
+            if allow_latched_fault and (self._servo_enabled or self._servo_cleanup_pending):
+                return False
+            feedback_at = self._last_realtime_state_at
+            state = self._last_realtime_state
+            if (state is not None and feedback_at >= stopped_at
+                    and time.monotonic() - feedback_at <= self._command_timeout):
+                if any(int(getattr(state, field, 0)) != 0 for field in (
+                    "EmergencyStop", "main_code", "sub_code", "safety_stop0_state", "safety_stop1_state",
+                    "collisionState",
+                )):
+                    return False
+                if int(state.robot_mode) == 1:
+                    return True  # Includes the operator already entering physical teach.
+                if int(state.robot_state) == 1 and int(state.program_state) == 1:
+                    if allow_latched_fault:
+                        speeds = getattr(state, "actual_qd", ())
+                        if (len(speeds) != 6
+                                or not all(math.isfinite(speed) for speed in speeds)
+                                or sum(math.radians(speed) ** 2 for speed in speeds) > 0.02 ** 2):
+                            time.sleep(0.02)
+                            continue
+                    error = self._select_motion_mode(1)
+                    if error is not None:
+                        self.get_logger().warning(f"Servo stopped, but manual mode was not restored: {error}")
+                    else:
+                        self.get_logger().info("Hold servo stopped; FR5 returned to manual mode.")
+                    return error is None
+            time.sleep(0.02)
+        self.get_logger().warning("Servo stopped; skipped manual handoff without fresh standstill feedback.")
+        return False
+
+    def _schedule_manual_retry(self):
+        now = time.monotonic()
+        self._manual_retry_delay_s = 2.0
+        self._manual_retry_at = now + self._manual_retry_delay_s
+        self._manual_retry_confirm_after = now
+        Fr5DirectDriver._report_manual_handoff(self, 1)
+
+    def _report_manual_handoff(self, status):
+        publisher = getattr(self, "_manual_handoff_pub", None)
+        if publisher is not None:
+            publisher.publish(Int8(data=status))
+
+    def _retry_manual_handoff(self, now):
+        if self._servo_enabled or self._native_drag_active or self._return_active or self._auto_tension_active:
+            return
+        if self._hold_intent_direction != 0 or getattr(self, "_physical_teach_reported", False):
+            return
+        state = self._last_realtime_state
+        feedback_at = self._last_realtime_state_at
+        if (state is None or feedback_at <= self._manual_retry_confirm_after
+                or now - feedback_at > self._command_timeout):
+            return
+        if any(int(getattr(state, field, 0)) != 0 for field in (
+            "EmergencyStop", "main_code", "sub_code", "safety_stop0_state",
+            "safety_stop1_state", "collisionState",
+        )):
+            return
+        if int(state.robot_state) != 1 or int(state.program_state) != 1:
+            return
+        joints, tcp = state.actual_qd[:], state.actual_TCP_Speed[:]
+        if (len(joints) != 6 or len(tcp) != 6 or not all(math.isfinite(v) for v in (*joints, *tcp))
+                or math.hypot(*map(math.radians, joints)) > 0.02
+                or math.hypot(*tcp[:3]) > 2.0 or math.hypot(*map(math.radians, tcp[3:])) > 0.02):
+            return
+        self._manual_retry_delay_s = min(self._manual_retry_delay_s * 2, 10.0)
+        self._manual_retry_at = now + self._manual_retry_delay_s
+        if self._servo_cleanup_pending:
+            self._reset_command_proxy()
+            if self._end_servo("scheduled manual handoff", attempts=1) == 0:
+                # Use a new stationary frame after the actual stop acceptance.
+                self._manual_retry_confirm_after = time.monotonic()
+                self._manual_retry_at = self._manual_retry_confirm_after
+            return
+        error = self._select_motion_mode(1)
+        if error is None:
+            self._manual_retry_at = None
+            Fr5DirectDriver._report_manual_handoff(self, 2 if self._hardware_fault_latched else 0)
+            self.get_logger().info("FR5 returned to manual mode after deferred handoff.")
+        else:
+            self.get_logger().warning(f"Deferred manual handoff: {error}")
+
     def _ensure_enabled_for_motion(self, mode):
         """Enable only for a requested motion, never for passive manual recovery."""
         if time.monotonic() - self._last_realtime_state_at > self._realtime_state_timeout_s:
@@ -1063,6 +1365,9 @@ class Fr5DirectDriver(Node):
         # Latch locally before the first RPC so no later controller request can
         # restart motion while the hardware stop sequence is still executing.
         self._hardware_emergency_latched = True
+        self._manual_retry_at = None
+        self._fault_manual_handoff_pending = False
+        Fr5DirectDriver._report_manual_handoff(self, 0)
         self._twist = Twist()
         self._traction_mode = TractionCommand.DISABLED
         self._return_active = False
@@ -1148,33 +1453,34 @@ class Fr5DirectDriver(Node):
             response.message = "FR5 emergency recovery rejected while motion is active."
             return response
 
-        results = []
-        for command, args in (
-            ("ResetAllError", ()),
-            ("Mode", (0,)),
-            ("RobotEnable", (1,)),
-        ):
-            code, detail = self._run_hardware_command(command, *args)
-            results.append((command, code, detail))
-
-        enable_code = next(code for name, code, _ in results if name == "RobotEnable")
-        mode_code = next(code for name, code, _ in results if name == "Mode")
-        reset_code = next(code for name, code, _ in results if name == "ResetAllError")
-        if enable_code == 0 and mode_code == 0 and reset_code == 0:
+        response.success = False
+        reset_code, reset_detail = self._run_hardware_command("ResetAllError")
+        if reset_code != 0:
+            response.message = (
+                f"FR5 控制柜命令通道（20003）未确认复位：{reset_detail}。"
+                if reset_code is None
+                else f"FR5 控制柜拒绝复位，返回码 {reset_code}。"
+            )
             if self._servo_cleanup_pending:
-                # StopMotion and RobotEnable(0) halt motion, but do not close
-                # ServoMoveStart. A stale Cartesian servo session can make
-                # EndForceDragControl report ON while the arm cannot move.
-                servo_end_code = self._end_servo("hardware emergency recovery")
-                if servo_end_code != 0:
-                    self._run_hardware_command("RobotEnable", 0)
-                    self._run_hardware_command("Mode", 1)
-                    response.success = False
-                    response.message = (
-                        "FR5 emergency recovery could not close the previous "
-                        "Cartesian servo session. Robot disabled."
-                    )
-                    return response
+                response.message += "上一次伺服停止仍未确认。"
+            return response
+
+        # An interrupted ServoMoveStart session must be closed before the
+        # recovery can re-enable the robot.
+        if self._servo_cleanup_pending and self._end_servo("hardware emergency recovery") != 0:
+            disable_code, _ = self._run_hardware_command("RobotEnable", 0)
+            self._run_hardware_command("Mode", 1)
+            response.message = "FR5 未确认上一段伺服已结束，恢复中止。"
+            if disable_code != 0:
+                response.message += "下使能也未确认。"
+            return response
+
+        mode_code, mode_detail = self._run_hardware_command("Mode", 0)
+        if mode_code == 0:
+            enable_code, enable_detail = self._run_hardware_command("RobotEnable", 1)
+        else:
+            enable_code, enable_detail = None, "未执行"
+        if enable_code == 0:
             state = self._robot.robot_state_pkg
             if hasattr(state, "ft_sensor_active") and int(state.ft_sensor_active) != 1:
                 sensor_code, sensor_detail = self._run_hardware_command("FT_Activate", 1)
@@ -1211,6 +1517,8 @@ class Fr5DirectDriver(Node):
                 return response
             self._hardware_emergency_latched = False
             self._hardware_fault_latched = False
+            self._manual_retry_at = None
+            Fr5DirectDriver._report_manual_handoff(self, 0)
             self._publish_health(True)
             response.success = True
             response.message = "FR5 errors cleared; manual mode ready for setup."
@@ -1219,9 +1527,9 @@ class Fr5DirectDriver(Node):
         self._run_hardware_command("RobotEnable", 0)
         self._run_hardware_command("Mode", 1)
         response.success = False
-        response.message = "FR5 emergency recovery failed: " + ", ".join(
-            f"{name}={code if code is not None else detail}"
-            for name, code, detail in results
+        response.message = (
+            f"FR5 emergency recovery failed: Mode={mode_code if mode_code is not None else mode_detail}, "
+            f"RobotEnable={enable_code if enable_code is not None else enable_detail}"
         )
         return response
 
@@ -1321,6 +1629,10 @@ class Fr5DirectDriver(Node):
         )
 
     def _start_return_to_pose(self, response, target_pose, label):
+        if getattr(self, "_hold_to_move", False):
+            response.success = False
+            response.message = "Position return is unavailable in hold-to-move mode."
+            return response
         if target_pose is None:
             response.success = False
             response.message = f"Return rejected: {label} is not stored."
@@ -1394,6 +1706,10 @@ class Fr5DirectDriver(Node):
         )
 
     def _start_auto_tension(self, response, mode, label, increment):
+        if getattr(self, "_hold_to_move", False):
+            response.success = False
+            response.message = "Diagnostic tension motion is unavailable in hold-to-move mode."
+            return response
         # Read the limit at each operation. ROS2 parameter updates are valid
         # at runtime; using only the constructor cache made a successful
         # parameter change appear ineffective to the operator.
@@ -1450,7 +1766,7 @@ class Fr5DirectDriver(Node):
         )
         return response
 
-    def _publish_feedback(self, stamp, joints, speeds, wrench, pose):
+    def _publish_feedback(self, stamp, joints, speeds, wrench, pose, tcp_speed):
         joint_message = JointState()
         joint_message.header.stamp = stamp
         joint_message.name = [f"j{i}" for i in range(1, 7)]
@@ -1482,6 +1798,20 @@ class Fr5DirectDriver(Node):
         quaternion = _quaternion_from_rpy_degrees(*pose[3:])
         ee_message.pose.orientation.x, ee_message.pose.orientation.y = quaternion[:2]
         ee_message.pose.orientation.z, ee_message.pose.orientation.w = quaternion[2:]
+        model = getattr(self, "_pose_wrench_model", None)
+        if model is not None and all(map(math.isfinite, pose)):
+            zero, supported = model.estimate(tuple(value / 1000 for value in pose[:3]), quaternion)
+            residual = [measured - baseline for measured, baseline in zip(wrench[:3], zero)]
+            force = Vector3(x=residual[0], y=residual[1], z=residual[2])
+            corrected = WrenchStamped(
+                header=wrench_message.header, wrench=Wrench(force=force, torque=wrench_message.wrench.torque)
+            )
+            self._pose_wrench_pub.publish(self._pose_wrench_message_type(wrench=corrected, supported=supported))
+        if tcp_speed is not None:
+            linear = ee_message.twist.linear
+            angular = ee_message.twist.angular
+            linear.x, linear.y, linear.z = [speed / 1000.0 for speed in tcp_speed[:3]]
+            angular.x, angular.y, angular.z = [math.radians(speed) for speed in tcp_speed[3:]]
         self._ee_pub.publish(ee_message)
 
     def _read_realtime_state(self, now):
@@ -1494,22 +1824,37 @@ class Fr5DirectDriver(Node):
         its realtime port 20004 packet, so use that single packet instead.
         """
         state = self._robot.robot_state_pkg
-        if isinstance(state, type) or not hasattr(state, "frame_cnt"):
+        available = not isinstance(state, type) and hasattr(state, "frame_cnt")
+        if not self._hold_to_move and not available:
             raise RuntimeError("FR5 realtime state packet is not available")
-        if state is self._last_realtime_state:
-            if now - self._last_realtime_state_at > self._realtime_state_timeout_s:
+        previous = self._last_realtime_state
+        if self._hold_to_move and available:
+            # The pinned SDK can copy from the raw TCP receive buffer when
+            # the verified frame was fragmented, or return the same counter
+            # twice when frames were coalesced. Neither refreshes feedback.
+            available = getattr(state, "frame_head", None) == 0x5A5A and (
+                previous is None or state.frame_cnt != previous.frame_cnt
+            )
+        if not available or state is previous:
+            since = self._last_realtime_state_at if previous is not None else self._feedback_started_at
+            if now - since > self._realtime_state_timeout_s:
                 raise RuntimeError("FR5 realtime state stream is stale")
             return None
-        self._last_realtime_state = state
-        self._last_realtime_state_at = now
         joints = [state.jt_cur_pos[index] for index in range(6)]
         pose = [state.tl_cur_pos[index] for index in range(6)]
         speeds = [state.actual_qd[index] for index in range(6)]
         wrench = [state.ft_sensor_data[index] for index in range(6)]
+        tcp_speed = None
+        if self._hold_to_move:
+            tcp_speed = state.actual_TCP_Speed[:]
+            if len(tcp_speed) != 6 or not all(math.isfinite(speed) for speed in tcp_speed):
+                raise RuntimeError("FR5 realtime TCP velocity feedback is invalid")
         if self._force_reference_custom_active:
             wrench = _custom_drag_wrench_to_base(wrench, pose)
+        self._last_realtime_state = state
+        self._last_realtime_state_at = now
         self._observe_teach_drag_state(state, wrench)
-        return joints, pose, speeds, wrench
+        return joints, pose, speeds, wrench, tcp_speed
 
     def _report_physical_teach(self, active):
         if getattr(self, "_physical_teach_reported", None) == active:
@@ -1519,15 +1864,64 @@ class Fr5DirectDriver(Node):
         if publisher is not None:
             publisher.publish(Bool(data=active))
 
+    def _query_physical_teach(self):
+        # Native force drag can also report state 4. IsInDragTeach reads the
+        # physical teach switch, independently of EndForceDragControl state.
+        # A separate bounded read connection never replaces the command proxy
+        # or opens a second SDK realtime-state owner.
+        with xmlrpc.client.ServerProxy(
+            f"http://{self._robot_ip}:20003", transport=_TimeoutTransport(0.2)
+        ) as observer:
+            result = observer.IsInDragTeach()
+        if (not isinstance(result, (tuple, list)) or len(result) < 2
+                or int(result[0]) != 0 or int(result[1]) not in (0, 1)):
+            raise RuntimeError(f"Invalid physical teach-switch status: {result}")
+        return bool(int(result[1]))
+
+    def _poll_physical_teach_during_native(self, now):
+        if not self._native_drag_active or getattr(self, "_native_physical_teach_confirmed", False):
+            return
+        state = self._robot.robot_state_pkg
+        if (int(getattr(state, "robot_state", 1)) != 4 or int(state.robot_mode) != 1
+                or now - self._last_realtime_state_at > self._realtime_state_timeout_s
+                or int(state.EmergencyStop) != 0 or int(state.main_code) != 0
+                or self._hardware_fault_latched or self._hardware_emergency_latched):
+            return
+        if now - getattr(self, "_last_teach_probe_at", 0.0) < 0.1:
+            return
+        self._last_teach_probe_at = now
+        try:
+            physical = self._query_physical_teach()
+            self._teach_probe_warned = False
+        except Exception as error:  # noqa: BLE001 - an unconfirmed switch must never tare.
+            if not getattr(self, "_teach_probe_warned", False):
+                self.get_logger().warning(f"Physical teach-switch observation deferred: {error}")
+                self._teach_probe_warned = True
+            return
+        if physical:
+            self._native_physical_teach_confirmed = True
+            self._teach_drag_ignore_until_clear = False
+            self._teach_drag_seen = True
+            self._teach_drag_motion_blocked = True
+            self._twist = Twist()
+            self._last_command_at = 0.0
+            Fr5DirectDriver._report_physical_teach(self, True)
+
     def _observe_teach_drag_state(self, state, wrench):
         # State 4 is SDK drag-teach, not the manual/automatic mode bit.
         # Native force-drag and its trailing state packets must not tare.
         motion_state = getattr(state, "robot_state", None)
         if motion_state is None:
             return
-        if self._native_drag_active or self._servo_enabled:
+        manual_teach = int(motion_state) == 4 and int(state.robot_mode) == 1
+        # Cartesian control runs in automatic mode. A real switch to manual
+        # drag-teach must still be observed even before its servo flag clears.
+        confirmed_physical = getattr(self, "_native_physical_teach_confirmed", False)
+        if (self._native_drag_active and not confirmed_physical) or (
+            self._servo_enabled and not manual_teach and not self._teach_drag_seen
+        ):
             self._teach_drag_seen = False
-            self._teach_drag_ignore_until_clear = True
+            self._teach_drag_ignore_until_clear = int(motion_state) == 4
             Fr5DirectDriver._report_physical_teach(self, False)
             return
         if self._teach_drag_ignore_until_clear:
@@ -1539,20 +1933,33 @@ class Fr5DirectDriver(Node):
                    and not self._hardware_fault_latched and not self._hardware_emergency_latched)
         if not healthy:
             self._teach_drag_seen = False
+            self._native_physical_teach_confirmed = False
             Fr5DirectDriver._report_physical_teach(self, False)
             return
-        if int(motion_state) == 4 and int(state.robot_mode) == 1:
+        if manual_teach:
             self._teach_drag_seen = True
+            self._teach_drag_motion_blocked = True
+            self._twist = Twist()
+            self._last_command_at = 0.0
             Fr5DirectDriver._report_physical_teach(self, True)
-        elif int(motion_state) == 1 and self._teach_drag_seen:
+        elif int(motion_state) != 4 and self._teach_drag_seen:
+            # Exiting can first report running/paused while the arm settles.
+            # The manager waits for fresh stationary feedback before taring.
+            if not all(math.isfinite(float(value)) for value in wrench[:3]):
+                return
             self._teach_drag_seen = False
+            self._native_physical_teach_confirmed = False
             event = WrenchStamped()
             event.header.stamp = self.get_clock().now().to_msg()
             event.header.frame_id = "base_link"
             event.wrench.force.x, event.wrench.force.y, event.wrench.force.z = wrench[:3]
             Fr5DirectDriver._report_physical_teach(self, False)
             self._teach_drag_exit_pub.publish(event)
-            self.get_logger().info("Physical drag-teach exited; requested a fresh force baseline.")
+            self.get_logger().info(
+                "Physical drag-teach exited; requesting a fresh direction."
+                if getattr(self, "_hold_to_move", False)
+                else "Physical drag-teach exited; requested a fresh force baseline."
+            )
         elif int(motion_state) == 1:
             Fr5DirectDriver._report_physical_teach(self, False)
 
@@ -1575,9 +1982,22 @@ class Fr5DirectDriver(Node):
         # not merely metadata. Keep it equal to the host send period so the
         # controller does not finish an 8 ms move and sit idle while waiting
         # for a later command (the former source of assisted-drag stepping).
-        code = self._robot.ServoCart(
-            mode, sanitized_desc_pos, cmdT=self._motion_period_s
-        )
+        try:
+            code = self._robot.ServoCart(
+                mode, sanitized_desc_pos, cmdT=self._motion_period_s
+            )
+        except (OSError, xmlrpc.client.ProtocolError) as error:
+            failed_at = time.monotonic()
+            elapsed = failed_at - started_at
+            feedback_at = getattr(self, "_last_realtime_state_at", 0.0)
+            feedback_age = f"{failed_at - feedback_at:.3f} s" if feedback_at else "unavailable"
+            stage = getattr(getattr(self, "_command_transport", None), "stage", "unknown")
+            self._reset_command_proxy()
+            raise RuntimeError(
+                f"FR5 ServoCart mode {mode} through port 20003 failed after "
+                f"{elapsed:.3f} s: {error}; phase={stage}; realtime port 20004 feedback age: {feedback_age}; "
+                f"{Fr5DirectDriver._cartesian_tracking_feedback(self)}"
+            ) from error
         elapsed = time.monotonic() - started_at
         if self._motion_statistics_since <= 0.0:
             self._motion_statistics_since = started_at
@@ -1623,6 +2043,23 @@ class Fr5DirectDriver(Node):
                     f"(limit {self._command_timeout:.3f} s)"
                 )
         return code
+
+    def _cartesian_tracking_feedback(self):
+        state = getattr(self, "_last_realtime_state", None)
+        if state is None:
+            return "no FR5 state snapshot"
+        actual = getattr(state, "actual_TCP_Speed", ())[:3]
+        cabinet_target = getattr(state, "target_TCP_Speed", ())[:3]
+        actual_speed = f"{math.hypot(*actual):.1f}" if len(actual) == 3 else "n/a"
+        target_speed = f"{math.hypot(*cabinet_target):.1f}" if len(cabinet_target) == 3 else "n/a"
+        return (
+            f"FR5 state={getattr(state, 'robot_state', '?')} "
+            f"fault={getattr(state, 'main_code', '?')}/{getattr(state, 'sub_code', '?')} "
+            f"safety={getattr(state, 'safety_stop0_state', '?')}/"
+            f"{getattr(state, 'safety_stop1_state', '?')} "
+            f"TCP actual/target={actual_speed}/{target_speed} mm/s "
+            f"joints_deg={[round(v, 2) for v in getattr(state, 'jt_cur_pos', ())]}"
+        )
 
     def _restart_motion_cadence_after_delay(self, elapsed_s):
         """Discard delayed work while keeping the current traction task active."""
@@ -1700,6 +2137,8 @@ class Fr5DirectDriver(Node):
         # Assisted drag runs continuously inside the FR5 controller. Never
         # interleave host-side ServoCart packets with that controller mode.
         if self._native_drag_active:
+            return
+        if getattr(self, "_teach_drag_motion_blocked", False):
             return
         if not self._servo_enabled:
             return
@@ -1807,6 +2246,11 @@ class Fr5DirectDriver(Node):
                 raise RuntimeError(f"ServoCart return-zero failed: {code}")
             return
 
+        hold = getattr(self, "_hold_to_move", False)
+        frame = self._hold_feedback(now) if hold else None
+        if hold and frame is None:
+            self._stop_hold_on_invalid_feedback()
+            return
         command_fresh = now - self._last_command_at <= self._command_timeout
         linear = [self._twist.linear.x, self._twist.linear.y, self._twist.linear.z]
         magnitude = math.sqrt(sum(value * value for value in linear))
@@ -1823,6 +2267,13 @@ class Fr5DirectDriver(Node):
             linear = self._limit_direction_search(linear, now)
         if getattr(self, "_motion_recovery_active", False):
             linear = self._limit_motion_recovery_velocity(linear, motion_dt)
+        if hold and (
+            not self._hold_intent_live(now)
+            or self._traction_mode not in _HOLD_MOTION_MODES
+            or (self._traction_mode == TractionCommand.DIRECTION_SEARCH
+                and self._hold_intent_direction != 1)
+        ):
+            linear = [0.0, 0.0, 0.0]
         if self._traction_mode == TractionCommand.DRAG:
             # Retained private host drag uses tool-frame increments. Native
             # EndForceDragControl never reaches this branch.
@@ -1833,7 +2284,7 @@ class Fr5DirectDriver(Node):
             # controller's incremental tracking behavior. Keep a base pose so
             # every accepted packet advances it by exactly v*cmdT. Bound
             # following error instead of accumulating a catch-up move.
-            pose = self._latest_pose
+            pose = list(frame[1]) if hold else self._latest_pose
             if pose is None or len(pose) != 6 or not all(math.isfinite(v) for v in pose):
                 raise RuntimeError("FR5 TCP pose unavailable for Cartesian trajectory")
             if self._cartesian_target_pose is None or not any(linear):
@@ -1862,13 +2313,28 @@ class Fr5DirectDriver(Node):
                 if self._tracking_limit_since is None:
                     self._tracking_limit_since = now
                     self._tracking_limit_anchor_pose = list(pose[:3])
+                    self._tracking_limit_report_at = now
                     self.get_logger().warning(
                         "Cartesian target lead limited to "
                         f"{self._max_servo_tracking_error_mm:.1f} mm; dropping excess advance"
                     )
-                progress_mm = math.sqrt(sum(
-                    (pose[i] - self._tracking_limit_anchor_pose[i]) ** 2 for i in range(3)
-                ))
+                displacement = [pose[i] - self._tracking_limit_anchor_pose[i] for i in range(3)]
+                commanded_speed = math.hypot(*linear)
+                if hold and self._traction_mode == _HOLD_JOG and commanded_speed > 0.0:
+                    # Motion sideways or against the held direction does not
+                    # count as progress toward the requested displacement.
+                    progress_mm = self._base_servo_sign * sum(
+                        offset * velocity for offset, velocity in zip(displacement, linear)
+                    ) / commanded_speed
+                    if now - getattr(self, "_tracking_limit_report_at", now) >= 2.0:
+                        self._tracking_limit_report_at = now
+                        self.get_logger().warning(
+                            f"Cartesian lead remains bounded at {self._max_servo_tracking_error_mm:.1f} mm; "
+                            f"host request={commanded_speed * 1000:.1f} mm/s; "
+                            f"{Fr5DirectDriver._cartesian_tracking_feedback(self)}"
+                        )
+                else:
+                    progress_mm = math.hypot(*displacement)
                 if progress_mm >= 0.5:
                     self._tracking_limit_since = now
                     self._tracking_limit_anchor_pose = list(pose[:3])
@@ -1880,6 +2346,11 @@ class Fr5DirectDriver(Node):
             else:
                 self._tracking_limit_since = None
                 self._tracking_limit_anchor_pose = None
+            if hold and (
+                self._hardware_fault_latched or self._hardware_emergency_latched
+                or not self._servo_enabled or self._teach_drag_motion_blocked
+            ):
+                return
             recovery_generation = getattr(self, "_motion_recovery_generation", 0)
             code = self._servo_cart(0, target)
             # A successful delayed RPC may have reanchored to current TCP;
@@ -1894,64 +2365,87 @@ class Fr5DirectDriver(Node):
     def _feedback_loop(self):
         """Publish feedback independently of potentially slow motion RPCs."""
         period = 1.0 / self._rate_hz
+        feedback_fault_reported = False
         while not self._feedback_stop_event.is_set():
             now = time.monotonic()
             try:
                 state_snapshot = self._read_realtime_state(now)
                 if state_snapshot is not None:
-                    joints, pose, speeds, wrench = state_snapshot
+                    joints, pose, speeds, wrench, tcp_speed = state_snapshot
                     self._latest_joints, self._latest_pose = list(joints), list(pose)
                     self._latest_joint_speeds = list(speeds)
                     self._latest_wrench = list(wrench)
+                    if getattr(self, "_hold_to_move", False):
+                        self._hold_joint_frame = (now, tuple(pose), tuple(joints), tuple(speeds))
                     self._publish_feedback(
-                        self.get_clock().now().to_msg(), joints, speeds, wrench, pose
+                        self.get_clock().now().to_msg(), joints, speeds, wrench, pose, tcp_speed
                     )
                     self._publish_health(not self._hardware_fault_latched)
+                    if self._hold_to_move:
+                        self._publish_hold_feedback(now)
+                    feedback_fault_reported = False
                 # No new packet means no new health confirmation. The manager
                 # will use the last real feedback timestamp for stale detection.
             except Exception as error:  # noqa: BLE001  # Hardware faults must latch health loss.
-                self.get_logger().error(str(error))
-                self._hardware_fault_latched = True
-                self._twist = Twist()
-                self._last_command_at = 0.0
-                self._publish_health(False)
-                if self._stop_native_drag_best_effort("feedback fault") != 0:
-                    self._disable_after_failed_native_stop("feedback fault")
-                if self._servo_enabled:
-                    if self._end_servo("feedback fault") != 0:
-                        self._disable_after_failed_servo_stop("feedback fault")
-                self._servo_enabled = False
-                self._return_active = False
-                self._return_target_pose = None
-                self._auto_tension_active = False
                 self._hardware_fault_latched = True
                 self._publish_health(False)
+                if not feedback_fault_reported:
+                    self.get_logger().error(str(error))
+                    self._feedback_fault_stop_requested.set()
+                    feedback_fault_reported = True
             self._feedback_stop_event.wait(period)
+
+    def _stop_on_driver_fault(self, context):
+        self._hardware_fault_latched = True
+        self._twist = Twist()
+        self._last_command_at = 0.0
+        self._publish_health(False)
+        if self._stop_native_drag_best_effort(context) != 0:
+            self._disable_after_failed_native_stop(context)
+        servo_stopped = False
+        if self._servo_enabled:
+            servo_stopped = self._end_servo(context) == 0
+            if not servo_stopped:
+                self._disable_after_failed_servo_stop(context)
+        self._servo_enabled = False
+        if servo_stopped and getattr(self, "_hold_to_move", False):
+            self._fault_manual_handoff_pending = True
+        self._return_active = False
+        self._return_target_pose = None
+        self._auto_tension_active = False
 
     def _tick(self):
         """Run motion commands without holding up the feedback publisher."""
+        feedback_stop_request = getattr(self, "_feedback_fault_stop_requested", None)
+        if feedback_stop_request is not None and feedback_stop_request.is_set():
+            feedback_stop_request.clear()
+            # All command-channel RPCs use the ROS executor. The feedback
+            # thread cannot send a stop through an in-flight ServoCart proxy.
+            Fr5DirectDriver._stop_on_driver_fault(self, "feedback fault")
+            return
+        if getattr(self, "_fault_manual_handoff_pending", False):
+            self._fault_manual_handoff_pending = False
+            restored = self._restore_manual_after_hold_stop(allow_latched_fault=True)
+            if restored is True:
+                Fr5DirectDriver._report_manual_handoff(self, 2)
+            elif restored is False:
+                if not self._hardware_emergency_latched:
+                    Fr5DirectDriver._schedule_manual_retry(self)
         now = time.monotonic()
+        manual_retry_at = getattr(self, "_manual_retry_at", None)
+        if manual_retry_at is not None and now >= manual_retry_at:
+            Fr5DirectDriver._retry_manual_handoff(self, now)
+            now = time.monotonic()
         dt = now - self._last_tick
         self._last_tick = now
         try:
+            # Only ambiguous native-drag frames need this bounded RPC. Servo
+            # motion uses the realtime manual-mode edge with no extra query.
+            Fr5DirectDriver._poll_physical_teach_during_native(self, now)
             self._send_motion(now, dt)
         except Exception as error:  # noqa: BLE001  # Hardware faults must latch health loss.
             self.get_logger().error(str(error))
-            self._hardware_fault_latched = True
-            self._twist = Twist()
-            self._last_command_at = 0.0
-            self._publish_health(False)
-            if self._stop_native_drag_best_effort("motion fault") != 0:
-                self._disable_after_failed_native_stop("motion fault")
-            if self._servo_enabled:
-                if self._end_servo("motion fault") != 0:
-                    self._disable_after_failed_servo_stop("motion fault")
-            self._servo_enabled = False
-            self._return_active = False
-            self._return_target_pose = None
-            self._auto_tension_active = False
-            self._hardware_fault_latched = True
-            self._publish_health(False)
+            Fr5DirectDriver._stop_on_driver_fault(self, "motion fault")
 
     def destroy_node(self):
         self._feedback_stop_event.set()
