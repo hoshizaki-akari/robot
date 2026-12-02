@@ -359,7 +359,9 @@ public:
         timed_hold_subscription_ = create_subscription<msg::TimedHoldIntent>(
           "/traction/local_hold_intent", rclcpp::QoS(1).reliable(),
           [this](const msg::TimedHoldIntent::SharedPtr intent) {
-            on_hold_intent(intent->data, intent->monotonic_ns, true, intent->stop_reason);
+            const auto & axis = intent->resume_direction_base;
+            on_hold_intent(
+              intent->data, intent->monotonic_ns, true, intent->stop_reason, {axis.x, axis.y, axis.z});
           });
       } else {
         hold_intent_subscription_ = create_subscription<std_msgs::msg::Int8>(
@@ -861,12 +863,12 @@ private:
   bool pose_compensation_ready() const
   {
     return !pose_compensation_enabled_ ||
-           (pose_compensation_supported_ && fresh(pose_compensation_at_, 0.20));
+           (pose_compensation_supported_ && fresh(pose_compensation_at_, motion_pause_timeout_s_));
   }
 
   bool hold_force_available() const
   {
-    return !pose_compensation_enabled_ || fresh(pose_compensation_at_, 0.20);
+    return !pose_compensation_enabled_ || fresh(pose_compensation_at_, motion_pause_timeout_s_);
   }
 
   double direction_confirmation_force_n() const
@@ -1002,11 +1004,11 @@ private:
 
   void on_hold_intent(
     int8_t direction, int64_t source_stamp, bool monotonic = false,
-    const std::string & stop_reason = "")
+    const std::string & stop_reason = "", const Vec3 & resume_direction = {})
   {
     if (direction == 0) {
       if (hold_direction_ != 0) {
-        complete_motion(stop_reason.empty() ? "HOLD_RELEASED" : stop_reason);
+        complete_motion(stop_reason.empty() ? "HOLD_RELEASED" : stop_reason, "workstation");
       }
       hold_armed_ = true;
       return;
@@ -1034,6 +1036,17 @@ private:
     if (!hold_armed_) {return;}
     hold_armed_ = false;
     if (!hold_ready()) {return;}
+    const bool reuse_direction = recorded_direction_valid_ &&
+      (direction < 0 || hold_forward_direction_valid_);
+    const bool retry_requested =
+      resume_direction.x != 0.0 || resume_direction.y != 0.0 || resume_direction.z != 0.0;
+    if (!finite(resume_direction) || (retry_requested &&
+      (stop_reason_ != "HOLD_FEEDBACK_LOST" || !reuse_direction ||
+      !finite(recorded_direction_) || norm(recorded_direction_ - resume_direction) > 1e-6)))
+    {
+      RCLCPP_WARN(get_logger(), "Hold feedback retry rejected: no matching retained direction.");
+      return;
+    }
     if (direction < 0 && !recorded_direction_valid_) {
       stop_reason_ = "HOLD_NO_REVERSE_DIRECTION";
       return;
@@ -1055,8 +1068,6 @@ private:
       return;
     }
 
-    const bool reuse_direction = recorded_direction_valid_ &&
-      (direction < 0 || hold_forward_direction_valid_);
     hold_teach_direction_pending_ = false;
     if (reuse_direction) {
       locked_direction_ = recorded_direction_;
@@ -1091,7 +1102,7 @@ private:
     } else if (!hold_driver_feedback_available() || !motion_feedback_fresh() || !live_joint() ||
       !hold_force_available())
     {
-      complete_motion("HOLD_FEEDBACK_LOST");
+      complete_motion("HOLD_FEEDBACK_LOST", "manager");
     }
   }
 
@@ -1171,7 +1182,7 @@ private:
     if (!session_active_) {begin_session();}
   }
 
-  void complete_motion(const std::string & reason)
+  void complete_motion(const std::string & reason, const char * feedback_source = "manager")
   {
     if (hold_to_move_) {
       if (hold_direction_ != 0) {++hold_completion_count_;}
@@ -1180,6 +1191,19 @@ private:
     }
     publish_disabled();
     request_controller_stop();
+    if (reason == "HOLD_FEEDBACK_LOST") {
+      RCLCPP_WARN(
+        get_logger(),
+        "HOLD_FEEDBACK_LOST source=%s; driver_ready=%d age=%.3f s; "
+        "wrench_valid=%d age=%.3f s; ee_valid=%d age=%.3f s; "
+        "joint_valid=%d age=%.3f s; compensated_stream=%d age=%.3f s; "
+        "motion_feedback_timeout=%.3f s",
+        feedback_source, hold_driver_feedback_ready_, age_seconds(hold_driver_feedback_at_),
+        wrench_valid_, age_seconds(last_wrench_steady_at_),
+        ee_valid_, age_seconds(last_ee_steady_at_),
+        joint_state_valid_, age_seconds(last_joint_state_steady_at_),
+        pose_compensation_enabled_, age_seconds(pose_compensation_at_), motion_pause_timeout_s_);
+    }
     if (hold_to_move_ && state_machine_.state() == TractionState::FAULT) {return;}
     stop_reason_ = reason;
     transition(TractionState::COMPLETED);
@@ -1979,7 +2003,7 @@ private:
               if (hold_to_move_ && live_hardware() && live_controller() &&
                 !hold_driver_feedback_available())
               {
-                complete_motion("HOLD_FEEDBACK_LOST");
+                complete_motion("HOLD_FEEDBACK_LOST", "driver_activation");
               } else {
                 enter_fault("CARTESIAN_CONTROLLER_START_FAILED", "Cartesian start rejected");
               }
@@ -2655,6 +2679,11 @@ private:
     if (hold_to_move_) {
       status.hold_direction = hold_direction_;
       status.hold_completion_count = hold_completion_count_;
+      if (recorded_direction_valid_) {
+        status.hold_recorded_direction_base.x = recorded_direction_.x;
+        status.hold_recorded_direction_base.y = recorded_direction_.y;
+        status.hold_recorded_direction_base.z = recorded_direction_.z;
+      }
       status.hold_speed_mm_s = hold_speed_mm_s_;
       status.hold_slack_force_n = hold_slack_force_n_;
       status.hold_direction_lock_force_n = hold_direction_lock_force_n_;

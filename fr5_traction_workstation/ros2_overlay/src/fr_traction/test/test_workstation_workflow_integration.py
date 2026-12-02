@@ -23,7 +23,7 @@ from controller_manager_msgs.srv import SwitchController
 from fairino_msgs.msg import PoseTwist
 from fr_traction.msg import PoseCompensatedWrench, TimedHoldIntent, TractionCommand, TractionStatus
 from fr_traction.srv import SetOperationMode, SetTargetForce
-from geometry_msgs.msg import Twist, WrenchStamped
+from geometry_msgs.msg import Twist, Vector3, WrenchStamped
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParametersAtomically
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
@@ -99,6 +99,7 @@ class WorkflowHarness:
         self.hold_intent = 0
         self.timed_hold = timed_hold
         self.hold_stop_reason = ""
+        self.hold_resume_direction = (0.0, 0.0, 0.0)
         self.hold_feedback_ready = True
         self.hold_intent_pub = None
         if hold_to_move:
@@ -275,6 +276,11 @@ class WorkflowHarness:
                     self.hold_intent_pub.publish(TimedHoldIntent(
                         data=self.hold_intent, monotonic_ns=time.monotonic_ns(),
                         stop_reason=self.hold_stop_reason,
+                        resume_direction_base=Vector3(
+                            x=self.hold_resume_direction[0],
+                            y=self.hold_resume_direction[1],
+                            z=self.hold_resume_direction[2],
+                        ),
                     ))
                 else:
                     self.hold_intent_pub.publish(Int8(data=self.hold_intent))
@@ -716,6 +722,77 @@ def test_hold_empty_search_can_restart_only_after_release_and_new_press(held_wor
     robot.hold_intent = 1
     robot.wait(lambda: robot.commands[-1][1].mode == TractionCommand.DIRECTION_SEARCH)
     assert robot.status.calibrated
+
+
+def test_hold_feedback_loss_logs_the_manager_channel_ages(held_workstation):
+    robot = held_workstation
+    robot.force = (10.0, 0.0, 0.0)
+    robot.wait(lambda: robot.status.actual_force_n > 9.0)
+    robot.hold_intent = 1
+    robot.wait(lambda: robot.status.state == TractionStatus.TRACTION)
+    robot.wrench_paused = True
+    robot.wait(lambda: robot.status.stop_reason == "HOLD_FEEDBACK_LOST")
+    diagnostics = robot.diagnostics()
+    assert "HOLD_FEEDBACK_LOST source=manager" in diagnostics
+    assert "wrench_valid=1 age=" in diagnostics
+    assert "motion_feedback_timeout=0.250 s" in diagnostics
+    assert robot.status.hold_direction == 0
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_timed_hold_feedback_retry_requires_retained_axis(tmp_path, direction):
+    robot = WorkflowHarness(tmp_path, hold_to_move=True, timed_hold=True)
+    try:
+        robot.ready()
+        robot.force = (6.0, 0.0, 0.0)
+        robot.wait(lambda: robot.status.ready and robot.status.actual_force_n > 5.5)
+        robot.hold_intent = 1
+        robot.wait(lambda: robot.status.state == TractionStatus.TRACTION)
+        axis = vector(robot.status.hold_recorded_direction_base)
+        assert close_direction(axis, (1.0, 0.0, 0.0))
+        if direction < 0:
+            robot.hold_intent = 0
+            robot.wait(lambda: robot.status.ready)
+            robot.hold_intent = direction
+            robot.wait(lambda: robot.status.state == TractionStatus.RELEASING)
+
+        robot.wrench_paused = True
+        robot.wait(lambda: robot.status.stop_reason == "HOLD_FEEDBACK_LOST")
+        robot.hold_intent = 0
+        robot.wrench_paused = False
+        if direction < 0:
+            # A retreat may resume even when the slack condition invalidates
+            # the forward lock. It still needs the same retained reverse axis.
+            robot.force = (0.0, 0.0, 0.0)
+            robot.wait(lambda: robot.status.hold_rope_slack)
+        robot.wait(lambda: robot.status.ready)
+        assert vector(robot.status.hold_recorded_direction_base) == axis
+
+        robot.hold_resume_direction = (0.0, 1.0, 0.0)
+        robot.hold_intent = direction
+        robot.pump(0.15)
+        assert robot.status.ready and robot.status.hold_direction == 0
+        assert "Hold feedback retry rejected" in robot.diagnostics()
+
+        robot.hold_intent = 0
+        robot.pump(0.10)
+        start = time.monotonic()
+        robot.hold_resume_direction = axis
+        robot.hold_intent = direction
+        robot.wait(lambda: robot.twists and robot.twists[-1][0] > start
+                   and direction * robot.twists[-1][1].linear.x > 0.04)
+        assert not any(
+            command.mode == TractionCommand.DIRECTION_SEARCH
+            for stamp, command in robot.commands if stamp > start
+        )
+
+        robot.hold_intent = 0
+        robot.wait(lambda: robot.status.ready and robot.status.stop_reason == "HOLD_RELEASED")
+        robot.hold_intent = direction
+        robot.pump(0.15)
+        assert robot.status.ready and robot.status.hold_direction == 0
+    finally:
+        robot.close()
 
 
 def test_hold_speed_setting_drives_both_directions_and_cannot_change_mid_motion(held_workstation):

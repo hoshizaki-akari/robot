@@ -599,7 +599,10 @@ class Fr5DirectDriver(Node):
 
     def _hold_feedback(self, now):
         frame = self._hold_joint_frame
-        if frame is None or not 0.0 <= now - frame[0] <= self._command_timeout:
+        # The feedback thread can publish after the motion tick began.
+        # Timestamp validation after the snapshot must see that newer frame.
+        checked_at = max(now, time.monotonic())
+        if frame is None or not 0.0 <= checked_at - frame[0] <= self._command_timeout:
             return None
         if not all(math.isfinite(value) for values in frame[1:] for value in values):
             return None
@@ -675,6 +678,8 @@ class Fr5DirectDriver(Node):
 
     def _stop_hold_on_invalid_feedback(self):
         # Keep the local stop visible until the manager confirms deactivation.
+        frame = self._hold_joint_frame
+        age = time.monotonic() - frame[0] if frame is not None else math.inf
         self._hold_feedback_interrupted = True
         self._hold_feedback_pub.publish(Bool(data=False))
         self._hold_input_armed = False
@@ -687,6 +692,10 @@ class Fr5DirectDriver(Node):
         else:
             self._servo_enabled = False
             Fr5DirectDriver._schedule_manual_retry(self)
+        self.get_logger().warning(
+            f"HOLD_FEEDBACK_LOST source=driver TCP frame age={age:.3f} s "
+            f"(limit {self._command_timeout:.3f} s, invalid or stale)"
+        )
 
     def _on_stamped_twist(self, message):
         # ROS can deliver queued samples after an XML-RPC call returns. A

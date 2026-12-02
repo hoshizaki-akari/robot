@@ -57,6 +57,8 @@ string fault_code
 string stop_reason
 string message
 uint64 hold_completion_count
+# Retained axis for hold-to-move, including when only retreat is available.
+geometry_msgs/Vector3 hold_recorded_direction_base
 float64 hold_speed_mm_s
 float64 hold_slack_force_n
 float64 hold_direction_lock_force_n

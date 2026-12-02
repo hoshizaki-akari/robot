@@ -15,6 +15,8 @@ from pathlib import Path
 
 INPUT_LEASE_S = 0.30
 MAX_PACKET_AGE_MS = 300
+PEDAL_RECOVERY_WINDOW_S = 1.25
+PEDAL_RECOVERY_STABLE_S = 0.12
 LEFT, RIGHT = 2, 3  # Linux EV_KEY KEY_1 and KEY_2.
 INPUT_EVENT = struct.Struct("@llHHi")
 SECONDARY_KEYBOARD_INTERFACE = re.compile(r"-if[0-9a-f]{2}(?=-event-kbd$)", re.IGNORECASE)
@@ -29,12 +31,28 @@ class HoldFeedback:
     normal_handoff: bool = False
     motion_active: bool = False
     stop_reason: str = ""
+    unhealthy_reason: str = ""
+    recovery_axis: tuple[float, float, float] | None = None
+    recovery_motion_locked: bool = False
+    recovery_state_allowed: bool = False
+    recovery_forward_available: bool = False
+    recovery_status_at: float = 0.0
 
     def permits(self, direction: int) -> bool:
         return (
             self.healthy and self.ready
             and (direction > 0 or self.reverse_available)
         )
+
+
+@dataclass
+class PedalRecovery:
+    direction: int
+    axis: tuple[float, float, float]
+    stop_sequence: int
+    deadline: float
+    ready_since: float | None = None
+    first_ready_status_at: float = 0.0
 
 
 class LinuxFootPedal:
@@ -155,6 +173,10 @@ class HoldInput:
         self.direction = 0
         self.pedal_armed = False
         self.pending_pedal: tuple[int, float, int] | None = None
+        self.pedal_recovery: PedalRecovery | None = None
+        self.pedal_recovery_used = False
+        self.pedal_motion_axis: tuple[float, float, float] | None = None
+        self.resume_direction: tuple[float, float, float] | None = None
         self.last_pedal_release_at = float("-inf")
         self.stop_reason = "HOLD_RELEASED"
         self.pedal: tuple[bool, bool] | None = None
@@ -186,12 +208,15 @@ class HoldInput:
         self.web_press = None
         self.pedal_armed = False
         self.pending_pedal = None
+        self.pedal_recovery = None
+        self.pedal_motion_axis = None
+        self.resume_direction = None
 
     def _expire(self, feedback: HoldFeedback) -> None:
         now = self._now()
         if self.page is not None and now >= self.page_until:
             self.release_page(self.page)
-        if not feedback.healthy:
+        if not feedback.healthy and self.pedal_recovery is None:
             self.stop("HOLD_FEEDBACK_LOST")
         elif self.owner == "web" and now >= self.web_until:
             self.stop("HOLD_INPUT_TIMEOUT")
@@ -201,14 +226,15 @@ class HoldInput:
     def watch_pedal(self, page_id: str, challenge_at: float) -> None:
         deadline = challenge_at + INPUT_LEASE_S
         if self._now() < deadline and (page_id in self.pedal_watches or self.active_page() == page_id):
-            if not self._pedal_page_available() and (self.owner == "pedal" or self.pending_pedal):
+            if not self._pedal_page_available() and (
+                    self.owner == "pedal" or self.pending_pedal or self.pedal_recovery):
                 self.stop("HOLD_PAGE_LINK_LOST")
             self.pedal_watches[page_id] = deadline
 
     def close_pedal_watch(self, page_id: str) -> None:
         self.pedal_watches.pop(page_id, None)
         if self.supervised_pedal and not self._pedal_page_available() and (
-                self.owner == "pedal" or self.pending_pedal is not None):
+                self.owner == "pedal" or self.pending_pedal is not None or self.pedal_recovery is not None):
             self.stop("HOLD_PAGE_LINK_LOST")
 
     def _pedal_page_available(self) -> bool:
@@ -304,10 +330,67 @@ class HoldInput:
         self.web_until = deadline
         return True
 
+    def _recover_pedal(self, feedback: HoldFeedback, same_press: bool) -> bool:
+        now = self._now()
+        if self.pedal_recovery is None:
+            if self.owner != "pedal" or not same_press or self.pedal_recovery_used:
+                return False
+            if (feedback.healthy and feedback.stop_sequence == self.owner_stop_sequence
+                    and feedback.recovery_motion_locked):
+                self.pedal_motion_axis = feedback.recovery_axis
+            stopped_on_feedback = (
+                feedback.stop_sequence == self.owner_stop_sequence + 1
+                and feedback.stop_reason == "HOLD_FEEDBACK_LOST"
+            )
+            if (self.pedal_motion_axis is None or not feedback.recovery_state_allowed
+                    or not self._pedal_page_available()
+                    or (feedback.healthy and not stopped_on_feedback)):
+                return False
+            recovery = PedalRecovery(
+                self.direction, self.pedal_motion_axis, self.owner_stop_sequence,
+                now + PEDAL_RECOVERY_WINDOW_S,
+            )
+            self.stop("HOLD_FEEDBACK_LOST")
+            self.pedal_recovery = recovery
+            self.pedal_recovery_used = True
+            return True
+
+        recovery = self.pedal_recovery
+        stopped_on_feedback = (
+            feedback.stop_sequence == recovery.stop_sequence + 1
+            and feedback.stop_reason == "HOLD_FEEDBACK_LOST"
+        )
+        if (not same_press or not self._pedal_page_available() or now >= recovery.deadline
+                or not feedback.recovery_state_allowed
+                or (feedback.stop_sequence != recovery.stop_sequence and not stopped_on_feedback)
+                or (stopped_on_feedback and feedback.recovery_axis != recovery.axis)
+                or (stopped_on_feedback and recovery.direction > 0 and not feedback.recovery_forward_available)):
+            self.stop()
+            return False
+        if not stopped_on_feedback or not feedback.permits(recovery.direction) or feedback.motion_active:
+            recovery.ready_since = None
+            return True
+        if recovery.ready_since is None:
+            recovery.ready_since = now
+            recovery.first_ready_status_at = feedback.recovery_status_at
+        elif (now - recovery.ready_since >= PEDAL_RECOVERY_STABLE_S
+              and feedback.recovery_status_at > recovery.first_ready_status_at):
+            self.owner = "pedal"
+            self.direction = recovery.direction
+            self.owner_stop_sequence = feedback.stop_sequence
+            self.resume_direction = recovery.axis
+            self.pedal_recovery = None
+        return True
+
     def poll(self, pressed: tuple[bool, bool] | None, feedback: HoldFeedback,
              *, interrupted: bool = False) -> int:
-        self._expire(feedback)
         before, self.pedal = self.pedal, pressed
+        if pressed == (False, False):
+            self.pedal_recovery_used = False
+        same_press = not interrupted and pressed == before and pressed in ((True, False), (False, True))
+        if self._recover_pedal(feedback, same_press):
+            return self.direction
+        self._expire(feedback)
         physical_release = self.owner == "pedal" and pressed == (False, False)
         if interrupted and not physical_release and (self.owner is not None or pressed != (False, False)):
             self.stop("HOLD_PEDAL_INTERRUPTED")

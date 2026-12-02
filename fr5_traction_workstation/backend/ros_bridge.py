@@ -7,6 +7,7 @@ ROS2 feedback and calls the traction manager services.
 from __future__ import annotations
 
 import copy
+import math
 import threading
 import time
 from typing import Any
@@ -275,6 +276,10 @@ class RosBridge:
             else _normalized(force_vector, minimum_norm=1.0)
         )
         locked_direction = [float(direction.x), float(direction.y), float(direction.z)]
+        recorded = getattr(message, "hold_recorded_direction_base", None)
+        recorded_axis = (float(recorded.x), float(recorded.y), float(recorded.z)) if recorded is not None else None
+        if recorded_axis and (not all(map(math.isfinite, recorded_axis)) or _vector_norm(recorded_axis) < 0.9):
+            recorded_axis = None
         reported_increase_direction = getattr(message, "increase_direction_base", None)
         increase_direction = locked_direction if _vector_norm(locked_direction) >= 0.9 else None
         if reported_increase_direction is not None:
@@ -323,6 +328,7 @@ class RosBridge:
                 "pose_compensation_enabled": bool(getattr(message, "pose_compensation_enabled", False)),
                 "pose_compensation_supported": bool(getattr(message, "pose_compensation_supported", False)),
                 "hold_reverse_available": bool(getattr(message, "hold_reverse_available", False)),
+                "hold_recorded_direction_base": recorded_axis,
                 "hold_boundary_blocked": bool(getattr(message, "hold_boundary_blocked", False)),
                 "hold_boundary_direction": int(getattr(message, "hold_boundary_direction", 0)),
                 "position_reached": bool(getattr(message, "position_reached", False)),
@@ -403,8 +409,8 @@ class RosBridge:
             self._robot_mode_at = time.monotonic()
 
     def snapshot(self, *, include_history: bool = True) -> dict[str, Any]:
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             fr5 = copy.deepcopy(self._fr5)
             fr5["robot_mode"] = self._robot_mode if now - self._robot_mode_at <= 0.5 else None
             traction = copy.deepcopy(self._traction)
@@ -449,25 +455,32 @@ class RosBridge:
         return result
 
     def _hold_input_healthy(self, now: float) -> bool:
+        return not self._hold_input_health_problem(now)
+
+    def _hold_input_health_problem(self, now: float) -> str:
         traction = self._traction
-        return (
-            self._started and bool(traction.get("hold_to_move")) and bool(traction.get("calibrated"))
-            and 0 <= now - self._last_joint_at <= 0.25
-            and 0 <= now - self._last_traction_at <= 0.25
-            and bool(self._fr5.get("valid")) and traction.get("state") not in (0, 9, 10, 11)
-            and "示教" not in str(traction.get("message", ""))
-        )
+        if not self._started or not traction.get("hold_to_move") or not traction.get("calibrated"):
+            return "bridge or hold-mode calibration not ready"
+        joint_age = now - self._last_joint_at
+        traction_age = now - self._last_traction_at
+        if (not self._fr5.get("valid") or not 0 <= joint_age <= 0.25
+                or not 0 <= traction_age <= 0.25):
+            return f"joint_valid={self._fr5.get('valid')} joint_age={joint_age:.3f}s traction_age={traction_age:.3f}s"
+        if traction.get("state") in (0, 9, 10, 11) or "示教" in str(traction.get("message", "")):
+            return f"traction_state={traction.get('state')} message={traction.get('message')}"
+        return ""
 
     def _hold_parameters_synced(self, traction: dict) -> bool:
         return all(traction.get(name) in (None, value)
                    for name, value in self._expected_hold_parameters.items())
 
     def hold_feedback(self) -> HoldFeedback:
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             traction = self._traction
             parameters_synced = self._hold_parameters_synced(traction)
-            healthy = self._hold_input_healthy(now)
+            unhealthy_reason = self._hold_input_health_problem(now)
+            healthy = not unhealthy_reason
             return HoldFeedback(
                 healthy=healthy,
                 ready=(healthy and parameters_synced and bool(traction.get("ready"))
@@ -479,15 +492,35 @@ class RosBridge:
                                 and traction.get("message") in ("正在确认伺服停止", "等待机械臂停稳")),
                 motion_active=healthy and bool(traction.get("hold_direction")),
                 stop_reason=str(traction.get("stop_reason", "")),
+                unhealthy_reason=unhealthy_reason,
+                recovery_axis=traction.get("hold_recorded_direction_base"),
+                recovery_motion_locked=(
+                    traction.get("state") in (6, 7) and bool(traction.get("hold_direction"))
+                    and bool(traction.get("direction_locked"))
+                ),
+                recovery_state_allowed=(
+                    self._started and bool(self._fr5.get("valid")) and bool(traction.get("hold_to_move"))
+                    and bool(traction.get("calibrated")) and traction.get("state") in (1, 6, 7, 8)
+                    and not traction.get("fault_code") and "示教" not in str(traction.get("message", ""))
+                ),
+                recovery_forward_available=bool(traction.get("direction_locked")),
+                recovery_status_at=self._last_traction_at,
             )
 
-    def publish_hold(self, direction: int, reason: str = "HOLD_RELEASED") -> None:
+    def publish_hold(self, direction: int, reason: str = "HOLD_RELEASED",
+                     *, resume_direction: tuple[float, float, float] | None = None) -> None:
         if self._started and self._hold_publisher is not None:
-            self._hold_publisher.publish(self._hold_message(data=direction))
+            # The legacy Int8 path has no same-axis validation for a retry.
+            self._hold_publisher.publish(self._hold_message(data=direction if resume_direction is None else 0))
             if self._timed_hold_publisher is not None:
-                self._timed_hold_publisher.publish(self._timed_hold(
+                message = self._timed_hold(
                     data=direction, monotonic_ns=time.monotonic_ns(), stop_reason=reason if not direction else "",
-                ))
+                )
+                if resume_direction is not None:
+                    message.resume_direction_base.x, message.resume_direction_base.y, message.resume_direction_base.z = (
+                        resume_direction
+                    )
+                self._timed_hold_publisher.publish(message)
 
     def heartbeat(self) -> None:
         if self._heartbeat_publisher is not None:

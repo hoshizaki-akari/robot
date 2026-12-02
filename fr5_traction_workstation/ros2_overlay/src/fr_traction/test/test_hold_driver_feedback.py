@@ -83,6 +83,14 @@ def test_hold_moves_without_workstation_joint_settings_and_release_reanchors(mon
     assert driver.packets[-1][1] == driver._latest_pose
 
 
+def test_motion_tick_accepts_coherent_feedback_published_after_it_started(monkeypatch):
+    driver, _ = hold_fixture(monkeypatch)
+    driver._hold_joint_frame = (100.01, (0.0,) * 6, (0.0,) * 6, (0.0,) * 6)
+    monkeypatch.setattr(driver_module.time, "monotonic", lambda: 100.02)
+    assert driver._hold_feedback(100.0) == driver._hold_joint_frame
+    assert driver._hold_feedback(100.3) is None
+
+
 def test_stale_feedback_ends_servo_and_requires_stop_confirmation(monkeypatch):
     driver, tick = hold_fixture(monkeypatch)
     tick()

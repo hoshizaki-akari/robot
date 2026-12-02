@@ -133,6 +133,28 @@ class BridgeTest(unittest.TestCase):
             bridge._on_traction(status)
             self.assertTrue(bridge.hold_feedback().permits(-1))
 
+    def test_feedback_clock_is_sampled_after_a_newer_callback_wins_the_lock(self):
+        bridge = RosBridge()
+        bridge._started = True
+        bridge._fr5 = {"valid": True}
+        bridge._traction = {"hold_to_move": True, "calibrated": True, "ready": True, "state": 1,
+                            "hold_direction": 0}
+        clock = 1.0
+
+        class CallbackFirst:
+            def __enter__(self):
+                nonlocal clock
+                clock += 0.01
+                bridge._last_joint_at = bridge._last_traction_at = clock
+
+            def __exit__(self, *_):
+                pass
+
+        bridge._lock = CallbackFirst()
+        with patch("backend.ros_bridge.time.monotonic", side_effect=lambda: clock):
+            self.assertTrue(bridge.hold_feedback().healthy)
+            self.assertTrue(bridge.snapshot()["traction"]["hold_input_feedback_healthy"])
+
 
 if __name__ == "__main__":
     unittest.main()

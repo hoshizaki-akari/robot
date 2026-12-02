@@ -231,10 +231,14 @@ async def _poll_hold_input() -> None:
     try:
         while True:
             pressed = pedal.read()
+            previous_direction = hold_input.direction
+            feedback = bridge.hold_feedback()
             direction = hold_input.poll(
-                pressed, bridge.hold_feedback(), interrupted=pedal.interrupted,
+                pressed, feedback, interrupted=pedal.interrupted,
             )
-            bridge.publish_hold(direction, hold_input.stop_reason)
+            bridge.publish_hold(direction, hold_input.stop_reason, resume_direction=hold_input.resume_direction)
+            if previous_direction and not direction and hold_input.stop_reason == "HOLD_FEEDBACK_LOST":
+                logger.warning("HOLD_FEEDBACK_LOST source=workstation %s", feedback.unhealthy_reason)
             await asyncio.sleep(0.04)
     finally:
         hold_input.stop()

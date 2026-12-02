@@ -3,6 +3,7 @@
 import asyncio
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -158,6 +159,69 @@ class HoldInputTest(unittest.TestCase):
         self.assertEqual(0, self.input.poll((True, False), completed))
         self.input.poll((False, False), completed)
         self.assertEqual(1, self.input.poll((True, False), completed))
+
+    def test_same_physical_hold_resumes_once_after_new_confirmed_feedback(self):
+        axis = (0.0, 1.0, 0.0)
+        active = HoldFeedback(healthy=True, motion_active=True, recovery_axis=axis,
+                              recovery_motion_locked=True, recovery_state_allowed=True)
+        for pedal, direction, loss_from_manager in (((True, False), 1, False), ((False, True), -1, True)):
+            with self.subTest(direction=direction):
+                self.setUp()
+                self.input.poll((False, False), self.healthy)
+                self.assertEqual(direction, self.input.poll(pedal, self.healthy))
+                self.assertEqual(direction, self.input.poll(pedal, active))
+                confirmed = HoldFeedback(
+                    healthy=True, ready=True, reverse_available=True, stop_sequence=1,
+                    stop_reason="HOLD_FEEDBACK_LOST", recovery_axis=axis, recovery_state_allowed=True,
+                    recovery_forward_available=direction > 0, recovery_status_at=self.now,
+                )
+                first_loss = confirmed if loss_from_manager else replace(active, healthy=False, motion_active=False)
+                self.assertEqual(0, self.input.poll(pedal, first_loss))
+                self.assertEqual("HOLD_FEEDBACK_LOST", self.input.stop_reason)
+                self.now += 0.04
+                self.assertEqual(0, self.input.poll(pedal, confirmed))
+                self.now += 0.13
+                self.assertEqual(0, self.input.poll(pedal, confirmed))  # One cached READY is insufficient.
+                self.assertEqual(direction, self.input.poll(pedal, replace(confirmed, recovery_status_at=self.now)))
+                self.assertEqual(axis, self.input.resume_direction)
+                self.assertEqual(0, self.input.poll(pedal, replace(confirmed, stop_sequence=2)))
+                self.assertIsNone(self.input.pedal_recovery)
+
+    def test_feedback_retry_cancels_on_release_timeout_fault_or_axis_change(self):
+        axis = (1.0, 0.0, 0.0)
+        active = HoldFeedback(healthy=True, motion_active=True, recovery_axis=axis,
+                              recovery_motion_locked=True, recovery_state_allowed=True)
+        ready = HoldFeedback(healthy=True, ready=True, stop_sequence=1, stop_reason="HOLD_FEEDBACK_LOST",
+                             recovery_axis=axis, recovery_state_allowed=True, recovery_forward_available=True)
+        pedal = (True, False)
+        for cancellation in ("release", "timeout", "fault", "axis", "unplug", "edge", "page", "wrong_stop"):
+            with self.subTest(cancellation=cancellation):
+                self.setUp()
+                self.input.poll((False, False), self.healthy)
+                self.input.poll(pedal, self.healthy)
+                self.input.poll(pedal, active)
+                self.input.poll(pedal, replace(active, healthy=False))
+                self.assertIsNotNone(self.input.pedal_recovery)
+                if cancellation == "release":
+                    self.input.poll((False, False), ready)
+                elif cancellation == "timeout":
+                    self.now += 1.3
+                    self.presence(2)
+                    self.input.poll(pedal, ready)
+                elif cancellation == "fault":
+                    self.input.poll(pedal, replace(ready, recovery_state_allowed=False))
+                elif cancellation == "axis":
+                    self.input.poll(pedal, replace(ready, recovery_axis=(0.0, 1.0, 0.0)))
+                elif cancellation == "unplug":
+                    self.input.poll(None, ready)
+                elif cancellation == "edge":
+                    self.input.poll(pedal, ready, interrupted=True)
+                elif cancellation == "page":
+                    self.input.release_page("page")
+                else:
+                    self.input.poll(pedal, replace(ready, stop_reason="HOLD_INTENT_LOST"))
+                self.assertIsNone(self.input.pedal_recovery)
+                self.assertEqual(0, self.input.direction)
 
     def test_stream_lease_is_exclusive_and_uses_original_challenge_deadline(self):
         self.now += 0.31
