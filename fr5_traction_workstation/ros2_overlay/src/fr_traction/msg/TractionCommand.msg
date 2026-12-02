@@ -20,3 +20,5 @@ float64 target_force_n
 uint8 direction_correction_mode
 geometry_msgs/Vector3 lateral_velocity_base
 float64 linear_speed_mps
+# HOLD_JOG uses a physical direction rather than a force-derived direction.
+bool physical_jog_direction

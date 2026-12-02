@@ -117,7 +117,7 @@ class Exercise:
                 "locked_direction_base": [1, 0, 0] if direction else None,
                 "hold_to_move": True,
                 "hold_direction": self.hold_direction,
-                "hold_reverse_available": self.latest_direction,
+                "hold_reverse_available": True,
                 "hold_rope_slack": self.force <= self.hold_slack_force_n,
                 "data_age_ms": 0,
             },
@@ -221,7 +221,6 @@ async def hold(request: HoldRequest) -> dict:
     else:
         check(identifier not in exercise.retired, "本次按住已结束，请重新按住")
         check(exercise.hold_id is None and request.direction != 0, "正在执行另一个按住操作")
-        check(request.direction > 0 or exercise.latest_direction, "还没有可以反向移动的方向")
         exercise.hold_id = identifier
         exercise.hold_direction = request.direction
         if request.direction == 1:

@@ -169,6 +169,7 @@ class UiBehaviorTest(unittest.TestCase):
           assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
           await readyFeedback();
           assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
+          assert.equal($('decreaseBtn').attributes['aria-disabled'], 'false');
           assert.equal($('workStatus').textContent, '等待牵引');
           feedback({}, { connected: false });
           assert.equal($('workStatus').textContent, '机械臂连接中断');

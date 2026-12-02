@@ -557,19 +557,24 @@ def test_hold_storage_failure_keeps_stop_and_next_press_available(held_workstati
     assert robot.status.calibrated
 
 
-def test_hold_startup_reverse_reference_is_opposite_tool_search_and_cannot_move(held_workstation):
+def test_hold_startup_reverse_moves_opposite_tool_search(held_workstation):
     robot = held_workstation
     assert close_direction(vector(robot.status.decrease_direction_base), (0.0, 0.0, 1.0))
     # Tool Z+ points along base X+ after this rotation.
     robot.orientation = (0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5))
     robot.wait(lambda: close_direction(vector(robot.status.decrease_direction_base), (1.0, 0.0, 0.0)))
-    assert not robot.status.hold_reverse_available
+    assert robot.status.hold_reverse_available
     assert vector(robot.status.hold_recorded_direction_base) == (0.0, 0.0, 0.0)
     robot.hold_intent = -1
-    robot.wait(lambda: robot.status.stop_reason == "HOLD_NO_REVERSE_DIRECTION")
-    assert not robot.switch_calls
+    robot.wait(lambda: robot.status.hold_direction == -1 and
+               robot.commands[-1][1].mode == TractionCommand.HOLD_JOG)
+    assert robot.commands[-1][1].physical_jog_direction
+    assert close_direction(vector(robot.commands[-1][1].locked_direction_base), (1.0, 0.0, 0.0))
+    robot.wait(lambda: robot.twists and robot.twists[-1][1].linear.x > 0.01)
     robot.hold_intent = 0
-    robot.pump(0.05)
+    robot.wait(lambda: robot.status.ready and robot.status.stop_reason == "HOLD_RELEASED")
+    robot.wait(lambda: robot.twists[-1][1].linear.x == 0.0)
+    assert vector(robot.status.hold_recorded_direction_base) == (0.0, 0.0, 0.0)
     robot.hold_intent = 1
     robot.wait(lambda: robot.commands[-1][1].mode == TractionCommand.DIRECTION_SEARCH)
     assert close_direction(vector(robot.commands[-1][1].locked_direction_base), (-1.0, 0.0, 0.0))
@@ -580,16 +585,14 @@ def test_hold_startup_reverse_reference_is_opposite_tool_search_and_cannot_move(
 def test_hold_jog_stops_on_input_loss_and_reacquires_after_slack(held_workstation):
     robot = held_workstation
     assert robot.status.hold_to_move
-    assert not robot.status.hold_reverse_available
+    assert robot.status.hold_reverse_available
     assert not robot.request(robot.clients["start"], Trigger.Request()).success
-    robot.hold_intent = -1
-    robot.wait(lambda: robot.status.stop_reason == "HOLD_NO_REVERSE_DIRECTION")
-    robot.hold_intent = 0
     robot.force = (10.0, 0.0, 0.0)
     robot.wait(lambda: robot.status.actual_force_n > 9.0)
     robot.hold_intent = 1
     robot.wait(lambda: robot.status.hold_direction == 1)
     robot.wait(lambda: robot.twists and robot.twists[-1][1].linear.x > 0.048)
+    assert not robot.commands[-1][1].physical_jog_direction
     assert robot.status.hold_reverse_available
     assert close_direction(vector(robot.status.decrease_direction_base), (-1.0, 0.0, 0.0))
     robot.hold_intent = None
@@ -766,7 +769,7 @@ def test_hold_empty_search_can_restart_only_after_release_and_new_press(held_wor
     robot.wait(lambda: robot.status.stop_reason == "DIRECTION_SEARCH_NO_FORCE" and robot.status.ready)
     robot.pump(0.25)
     assert robot.status.hold_direction == 0
-    assert not robot.status.hold_reverse_available
+    assert robot.status.hold_reverse_available
     assert robot.status.hold_completion_count == initial_completion + 1
 
     robot.hold_intent = 0

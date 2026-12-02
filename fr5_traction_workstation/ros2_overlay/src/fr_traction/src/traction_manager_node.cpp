@@ -902,6 +902,11 @@ private:
            hold_teach_direction_matches(*hold_teach_candidate_);
   }
 
+  bool hold_default_reverse_available() const
+  {
+    return !hold_teach_direction_pending_ && live_ee();
+  }
+
   bool hold_ready() const
   {
     std::string reason;
@@ -1080,6 +1085,8 @@ private:
     const bool lock_teach_candidate = hold_teach_candidate_available();
     const bool reuse_direction = recorded_direction_valid_ &&
       (direction < 0 || hold_forward_direction_valid_);
+    const bool use_tool_reverse = direction < 0 && !reuse_direction && !lock_teach_candidate &&
+      hold_default_reverse_available();
     const bool retry_requested =
       resume_direction.x != 0.0 || resume_direction.y != 0.0 || resume_direction.z != 0.0;
     if (!finite(resume_direction) || (retry_requested &&
@@ -1089,7 +1096,7 @@ private:
       RCLCPP_WARN(get_logger(), "Hold feedback retry rejected: no matching retained direction.");
       return;
     }
-    if (direction < 0 && !recorded_direction_valid_ && !lock_teach_candidate) {
+    if (direction < 0 && !reuse_direction && !lock_teach_candidate && !use_tool_reverse) {
       stop_reason_ = "HOLD_NO_REVERSE_DIRECTION";
       return;
     }
@@ -1109,7 +1116,9 @@ private:
       finalize_session();
       return;
     }
-    if (lock_teach_candidate && !hold_teach_candidate_available()) {
+    if ((lock_teach_candidate && !hold_teach_candidate_available()) ||
+      (use_tool_reverse && !hold_default_reverse_available()))
+    {
       stop_reason_ = "HOLD_FEEDBACK_LOST";
       finalize_session();
       return;
@@ -1125,6 +1134,10 @@ private:
         direction, norm(latest_wrench_), locked_direction_.x, locked_direction_.y, locked_direction_.z);
     } else if (reuse_direction) {
       locked_direction_ = recorded_direction_;
+    } else if (use_tool_reverse) {
+      // Hold commands apply the pedal sign to this axis. Keep the fallback
+      // local to this press so a later forward press may still search.
+      locked_direction_ = tool_search_direction_;
     } else if (!reacquire_after_teach && pose_compensation_ready() &&
       norm(latest_wrench_) >= hold_direction_lock_force_n_ &&
       norm(filtered_wrench_) >= hold_direction_lock_force_n_ &&
@@ -1140,6 +1153,7 @@ private:
     hold_teach_direction_ambiguous_ = false;
     hold_teach_candidate_.reset();
     hold_teach_samples_.clear();
+    hold_physical_jog_direction_ = use_tool_reverse;
     hold_direction_ = direction;
     hold_intent_at_ = pressed_at;
     direction_locked_ = !search_requested_;
@@ -1175,7 +1189,8 @@ private:
     }
     publish_command(
       msg::TractionCommand::HOLD_JOG, locked_direction_ * hold_direction_, 0.0,
-      msg::TractionCommand::DIRECTION_CORRECTION_OFF, {}, hold_speed_mm_s_ / 1000.0);
+      msg::TractionCommand::DIRECTION_CORRECTION_OFF, {}, hold_speed_mm_s_ / 1000.0,
+      hold_physical_jog_direction_);
   }
 
   void update_startup_calibration()
@@ -1889,7 +1904,7 @@ private:
     double target,
     uint8_t direction_correction_mode = msg::TractionCommand::DIRECTION_CORRECTION_OFF,
     const Vec3 & lateral_velocity = {},
-    double linear_speed_mps = 0.0)
+    double linear_speed_mps = 0.0, bool physical_jog_direction = false)
   {
     msg::TractionCommand command;
     command.header.stamp = now();
@@ -1900,6 +1915,7 @@ private:
     command.locked_direction_base.z = direction.z;
     command.target_force_n = target;
     command.linear_speed_mps = linear_speed_mps;
+    command.physical_jog_direction = physical_jog_direction;
     command.direction_correction_mode = direction_correction_mode;
     command.lateral_velocity_base.x = lateral_velocity.x;
     command.lateral_velocity_base.y = lateral_velocity.y;
@@ -2758,14 +2774,17 @@ private:
       status.pose_compensation_enabled = pose_compensation_enabled_;
       status.pose_compensation_supported = pose_compensation_ready();
       const bool teach_direction_available = hold_teach_candidate_available();
-      status.hold_reverse_available = recorded_direction_valid_ || teach_direction_available;
+      const bool default_reverse_available = hold_default_reverse_available();
+      status.hold_reverse_available = recorded_direction_valid_ || teach_direction_available ||
+        default_reverse_available;
       Vec3 decrease_direction;
-      if (recorded_direction_valid_) {
+      if (hold_direction_ < 0 && direction_locked_) {
+        decrease_direction = locked_direction_ * -1.0;
+      } else if (recorded_direction_valid_) {
         decrease_direction = recorded_direction_ * -1.0;
       } else if (teach_direction_available) {
         decrease_direction = *hold_teach_candidate_ * -1.0;
-      } else if (!hold_teach_direction_pending_ && live_ee()) {
-        // A startup reference only. The reverse press still requires a usable traction axis.
+      } else if (default_reverse_available) {
         decrease_direction = tool_search_direction_ * -1.0;
       }
       status.decrease_direction_base.x = decrease_direction.x;
@@ -2989,6 +3008,7 @@ private:
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_;
   bool calibrated_ = false;
   bool hold_to_move_ = false;
+  bool hold_physical_jog_direction_ = false;
   bool hold_record_awaiting_stop_ = false;
   bool pose_compensation_enabled_ = false;
   bool pose_compensation_supported_ = false;

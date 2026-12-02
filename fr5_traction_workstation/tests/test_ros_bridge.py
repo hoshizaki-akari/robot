@@ -79,17 +79,18 @@ class BridgeTest(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(0.1), snapshot["fr5"]["joint_velocity_deg_s"][0])
         self.assertIsNone(snapshot["traction"]["decrease_direction_base"])
 
-    def test_startup_reverse_reference_does_not_grant_reverse_motion(self):
+    def test_startup_reverse_is_available_without_recorded_traction_axis(self):
         bridge = RosBridge()
         message = FakeTraction()
         message.hold_to_move = True
-        message.hold_reverse_available = False
+        message.hold_reverse_available = True
         message.decrease_direction_base = SimpleNamespace(x=0.0, y=0.0, z=1.0)
         bridge._on_traction(message)
         traction = bridge.snapshot()["traction"]
         self.assertEqual(traction["decrease_direction_base"], [0.0, 0.0, 1.0])
-        self.assertFalse(traction["hold_reverse_available"])
+        self.assertTrue(traction["hold_reverse_available"])
         self.assertIsNone(traction["hold_recorded_direction_base"])
+        self.assertTrue(bridge.hold_feedback().reverse_available)
 
     def test_target_limit_parameter_is_confirmed_by_manager(self):
         bridge = RosBridge()

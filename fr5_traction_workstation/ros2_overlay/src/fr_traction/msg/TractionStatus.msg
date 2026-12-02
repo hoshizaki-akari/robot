@@ -65,5 +65,5 @@ float64 hold_direction_lock_force_n
 bool hold_rope_slack
 bool pose_compensation_enabled
 bool pose_compensation_supported
-# Reverse direction in base coordinates. The startup reference is not authorization to move.
+# Reverse direction in base coordinates. Input permission also requires ready.
 geometry_msgs/Vector3 decrease_direction_base

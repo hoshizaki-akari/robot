@@ -487,9 +487,16 @@ private:
         bounded_output.linear_velocity = unit * bounded_output.scalar_velocity_mps;
       }
     }
+    const bool physical_jog_direction = mode == ControlMode::HOLD_JOG &&
+      command_.physical_jog_direction;
+    if (physical_jog_direction && !ee_orientation_valid_) {
+      publish_zero();
+      publish_health(true);
+      return;
+    }
     if (mode == ControlMode::PRETENSION || mode == ControlMode::TRACTION ||
       mode == ControlMode::RELEASING || mode == ControlMode::POSITIONING ||
-      mode == ControlMode::UNLOADING || mode == ControlMode::HOLD_JOG)
+      mode == ControlMode::UNLOADING || (mode == ControlMode::HOLD_JOG && !physical_jog_direction))
     {
       // The KWR75D's physically verified assisted-drag mapping means that an
       // increasing-tension move is +X, +Y and -Z in tool coordinates.  The
@@ -519,8 +526,8 @@ private:
       }
       bounded_output.linear_velocity = calibrated_base_velocity;
     }
-    // DIRECTION_SEARCH is already the physical tool Z- axis expressed in
-    // base_link. Applying traction_sign_* here would reverse its meaning.
+    // Search and a physical jog already use a tool axis expressed in base_link.
+    // The force-axis sign correction would reverse their physical direction.
     if (mode == ControlMode::TRACTION || mode == ControlMode::RELEASING ||
       mode == ControlMode::DRAGGING || mode == ControlMode::POSITIONING ||
       mode == ControlMode::UNLOADING || mode == ControlMode::DIRECTION_SEARCH)
