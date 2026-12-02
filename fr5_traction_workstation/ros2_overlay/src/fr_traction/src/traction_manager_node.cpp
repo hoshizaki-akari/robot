@@ -2757,9 +2757,22 @@ private:
         age_seconds(hold_slack_since_) >= 0.20;
       status.pose_compensation_enabled = pose_compensation_enabled_;
       status.pose_compensation_supported = pose_compensation_ready();
-      status.hold_reverse_available = recorded_direction_valid_ || hold_teach_candidate_available();
+      const bool teach_direction_available = hold_teach_candidate_available();
+      status.hold_reverse_available = recorded_direction_valid_ || teach_direction_available;
+      Vec3 decrease_direction;
+      if (recorded_direction_valid_) {
+        decrease_direction = recorded_direction_ * -1.0;
+      } else if (teach_direction_available) {
+        decrease_direction = *hold_teach_candidate_ * -1.0;
+      } else if (!hold_teach_direction_pending_ && live_ee()) {
+        // A startup reference only. The reverse press still requires a usable traction axis.
+        decrease_direction = tool_search_direction_ * -1.0;
+      }
+      status.decrease_direction_base.x = decrease_direction.x;
+      status.decrease_direction_base.y = decrease_direction.y;
+      status.decrease_direction_base.z = decrease_direction.z;
       status.direction_locked = direction_locked_ || hold_forward_direction_valid_;
-      status.direction_available = status.direction_locked || hold_teach_candidate_available() ||
+      status.direction_available = status.direction_locked || teach_direction_available ||
         (!hold_teach_direction_pending_ && calibrated_ && hold_force_available() &&
         motion_feedback_fresh() && !teach_exit_tare_pending_ &&
         norm(filtered_wrench_) >= direction_confirmation_force_n());

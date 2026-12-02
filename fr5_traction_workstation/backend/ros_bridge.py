@@ -292,6 +292,14 @@ class RosBridge:
                 increase_direction = candidate
         if increase_direction is None and force_direction:
             increase_direction = force_direction
+        reported_decrease_direction = getattr(message, "decrease_direction_base", None)
+        decrease_direction = None
+        if reported_decrease_direction is not None:
+            decrease_direction = _normalized([
+                float(reported_decrease_direction.x),
+                float(reported_decrease_direction.y),
+                float(reported_decrease_direction.z),
+            ], minimum_norm=0.9)
         reported_lateral_velocity = getattr(message, "lateral_correction_velocity_base", None)
         lateral_velocity = (
             [
@@ -342,6 +350,7 @@ class RosBridge:
                 "force_vector_n": force_vector,
                 "force_direction_base": force_direction,
                 "increase_direction_base": increase_direction,
+                "decrease_direction_base": decrease_direction,
                 "locked_direction_base": locked_direction,
                 "ee_position_base_m": [float(ee.x), float(ee.y), float(ee.z)],
                 "axis_displacement_m": float(message.axis_displacement_m),
