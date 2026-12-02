@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -755,6 +756,8 @@ private:
     hold_forward_direction_valid_ = false;
     hold_teach_direction_pending_ = false;
     hold_teach_direction_ambiguous_ = false;
+    hold_teach_candidate_.reset();
+    hold_teach_samples_.clear();
     hold_armed_ = false;
     auto_direction_samples_.clear();
     auto_direction_started_ = {};
@@ -882,6 +885,23 @@ private:
            norm(latest_wrench_) > hold_slack_force_n_;
   }
 
+  bool hold_teach_direction_matches(const Vec3 & direction) const
+  {
+    // Cosine of the 15-degree direction calibration tolerance.
+    constexpr double min_alignment = 0.9659258262890683;
+    Vec3 measured_direction;
+    return normalize(latest_wrench_, measured_direction) &&
+           dot(measured_direction, direction) >= min_alignment;
+  }
+
+  bool hold_teach_candidate_available() const
+  {
+    return hold_teach_candidate_ && hold_teach_load_detected() && calibrated_ &&
+           !physical_teach_active_ && !teach_exit_tare_pending_ && motion_feedback_fresh() &&
+           hold_stationary() && fresh(hold_teach_samples_.back().received_at, motion_pause_timeout_s_) &&
+           hold_teach_direction_matches(*hold_teach_candidate_);
+  }
+
   bool hold_ready() const
   {
     std::string reason;
@@ -889,7 +909,8 @@ private:
            hold_force_available() &&
            hold_driver_feedback_available() &&
            switch_client_ && switch_client_->service_is_ready() &&
-           !physical_teach_active_ && !teach_exit_tare_pending_ && !hold_teach_load_detected() &&
+           !physical_teach_active_ && !teach_exit_tare_pending_ &&
+           (!hold_teach_load_detected() || hold_teach_candidate_available()) &&
            controller_stop_count_ == 0 && !controller_start_pending_ &&
            !hold_stop_confirmation_required_ &&
            !controller_activation_confirming_ && !native_drag_stop_pending_ &&
@@ -907,6 +928,7 @@ private:
     hold_teach_stationary_since_ = {};
     hold_teach_direction_started_ = {};
     hold_teach_direction_ambiguous_ = false;
+    hold_teach_candidate_.reset();
     hold_teach_samples_.clear();
     direction_locked_ = false;
     hold_forward_direction_valid_ = false;
@@ -921,6 +943,7 @@ private:
 
   void update_hold_teach_direction()
   {
+    constexpr std::chrono::duration<double> confirmation_window{0.20};
     if (!hold_teach_direction_pending_ || physical_teach_active_) {
       return;
     }
@@ -932,6 +955,8 @@ private:
     {
       hold_teach_stationary_since_ = {};
       hold_teach_direction_started_ = {};
+      hold_teach_direction_ambiguous_ = false;
+      hold_teach_candidate_.reset();
       hold_teach_samples_.clear();
       return;
     }
@@ -941,44 +966,59 @@ private:
     if (!hold_teach_load_detected()) {
       hold_teach_direction_started_ = {};
       hold_teach_direction_ambiguous_ = false;
+      hold_teach_candidate_.reset();
       hold_teach_samples_.clear();
-      if (age_seconds(hold_teach_stationary_since_) >= 0.20) {
+      if (age_seconds(hold_teach_stationary_since_) >= confirmation_window.count()) {
         teach_exit_tare_pending_ = false;
       }
       // Tension can return after the arm settles and before either pedal is
       // pressed. Keep checking for a direction until an action starts.
       return;
     }
+    if (wrench_sequence_ == hold_teach_sample_sequence_) {
+      return;
+    }
+    hold_teach_sample_sequence_ = wrench_sequence_;
+    if (!hold_teach_samples_.empty() &&
+      last_wrench_steady_at_ - hold_teach_samples_.back().received_at >
+      std::chrono::duration<double>(motion_pause_timeout_s_))
+    {
+      hold_teach_samples_.clear();
+      hold_teach_direction_started_ = {};
+      hold_teach_candidate_.reset();
+    }
     if (hold_teach_direction_started_.time_since_epoch().count() == 0) {
-      hold_teach_direction_started_ = std::chrono::steady_clock::now();
+      hold_teach_direction_started_ = last_wrench_steady_at_;
     }
-    if (wrench_sequence_ != hold_teach_sample_sequence_) {
-      hold_teach_sample_sequence_ = wrench_sequence_;
-      hold_teach_samples_.push_back(latest_wrench_);
+    hold_teach_samples_.push_back({last_wrench_steady_at_, latest_wrench_});
+    while (hold_teach_samples_.size() > 1 &&
+      last_wrench_steady_at_ - hold_teach_samples_[1].received_at >= confirmation_window)
+    {
+      hold_teach_samples_.pop_front();
     }
-    if (!calibrated_ || age_seconds(hold_teach_stationary_since_) < 0.20 ||
-      age_seconds(hold_teach_direction_started_) < 0.20)
+    if (!calibrated_ || age_seconds(hold_teach_stationary_since_) < confirmation_window.count() ||
+      last_wrench_steady_at_ - hold_teach_samples_.front().received_at < confirmation_window)
     {
       return;
     }
-    const auto result = robust_calibrate_direction(hold_teach_samples_, 5, 15.0);
-    if (!result.success) {
+    std::vector<Vec3> forces;
+    forces.reserve(hold_teach_samples_.size());
+    for (const auto & sample : hold_teach_samples_) {
+      forces.push_back(sample.force);
+    }
+    const auto result = robust_calibrate_direction(forces, 5, 15.0);
+    if (!result.success || !hold_teach_direction_matches(result.direction)) {
+      hold_teach_candidate_.reset();
       if (age_seconds(hold_teach_direction_started_) >= 1.0) {
         teach_exit_tare_pending_ = false;
         hold_teach_direction_ambiguous_ = true;
       }
-      hold_teach_stationary_since_ = {};
-      hold_teach_samples_.clear();
       return;
     }
-    recorded_direction_ = result.direction;
-    recorded_direction_valid_ = true;
-    hold_forward_direction_valid_ = true;
-    hold_teach_direction_pending_ = false;
-    RCLCPP_INFO(
-      get_logger(), "Physical drag-teach direction confirmed at %.2f N: [%.3f, %.3f, %.3f]",
-      norm(latest_wrench_), result.direction.x, result.direction.y, result.direction.z);
-    hold_teach_samples_.clear();
+    // Keep refreshing the preview as the rope settles. The first accepted
+    // pedal press commits the current axis for both directions.
+    hold_teach_candidate_ = result.direction;
+    hold_teach_direction_started_ = last_wrench_steady_at_;
     teach_exit_tare_pending_ = false;
     hold_teach_direction_ambiguous_ = false;
   }
@@ -1036,6 +1076,8 @@ private:
     if (!hold_armed_) {return;}
     hold_armed_ = false;
     if (!hold_ready()) {return;}
+    const bool reacquire_after_teach = hold_teach_direction_pending_;
+    const bool lock_teach_candidate = hold_teach_candidate_available();
     const bool reuse_direction = recorded_direction_valid_ &&
       (direction < 0 || hold_forward_direction_valid_);
     const bool retry_requested =
@@ -1047,7 +1089,7 @@ private:
       RCLCPP_WARN(get_logger(), "Hold feedback retry rejected: no matching retained direction.");
       return;
     }
-    if (direction < 0 && !recorded_direction_valid_) {
+    if (direction < 0 && !recorded_direction_valid_ && !lock_teach_candidate) {
       stop_reason_ = "HOLD_NO_REVERSE_DIRECTION";
       return;
     }
@@ -1067,11 +1109,24 @@ private:
       finalize_session();
       return;
     }
+    if (lock_teach_candidate && !hold_teach_candidate_available()) {
+      stop_reason_ = "HOLD_FEEDBACK_LOST";
+      finalize_session();
+      return;
+    }
 
-    hold_teach_direction_pending_ = false;
-    if (reuse_direction) {
+    if (lock_teach_candidate) {
+      locked_direction_ = *hold_teach_candidate_;
+      recorded_direction_ = locked_direction_;
+      recorded_direction_valid_ = true;
+      hold_forward_direction_valid_ = true;
+      RCLCPP_INFO(
+        get_logger(), "Hold press %d locked post-teach direction at %.2f N: [%.3f, %.3f, %.3f]",
+        direction, norm(latest_wrench_), locked_direction_.x, locked_direction_.y, locked_direction_.z);
+    } else if (reuse_direction) {
       locked_direction_ = recorded_direction_;
-    } else if (pose_compensation_ready() && norm(latest_wrench_) >= hold_direction_lock_force_n_ &&
+    } else if (!reacquire_after_teach && pose_compensation_ready() &&
+      norm(latest_wrench_) >= hold_direction_lock_force_n_ &&
       norm(filtered_wrench_) >= hold_direction_lock_force_n_ &&
       normalize(filtered_wrench_, locked_direction_))
     {
@@ -1081,6 +1136,10 @@ private:
     } else {
       search_requested_ = true;
     }
+    hold_teach_direction_pending_ = false;
+    hold_teach_direction_ambiguous_ = false;
+    hold_teach_candidate_.reset();
+    hold_teach_samples_.clear();
     hold_direction_ = direction;
     hold_intent_at_ = pressed_at;
     direction_locked_ = !search_requested_;
@@ -1721,6 +1780,7 @@ private:
   {
     if (direction_locked_) {return locked_direction_;}
     if (hold_to_move_ && hold_forward_direction_valid_) {return recorded_direction_;}
+    if (hold_to_move_ && hold_teach_candidate_available()) {return *hold_teach_candidate_;}
     if (operation_mode_ == OperationMode::UNLOADING && recorded_direction_valid_) {
       return recorded_direction_;
     }
@@ -2691,10 +2751,11 @@ private:
         age_seconds(hold_slack_since_) >= 0.20;
       status.pose_compensation_enabled = pose_compensation_enabled_;
       status.pose_compensation_supported = pose_compensation_ready();
-      status.hold_reverse_available = recorded_direction_valid_;
+      status.hold_reverse_available = recorded_direction_valid_ || hold_teach_candidate_available();
       status.direction_locked = direction_locked_ || hold_forward_direction_valid_;
-      status.direction_available = status.direction_locked ||
-        (calibrated_ && hold_force_available() && motion_feedback_fresh() && !teach_exit_tare_pending_ &&
+      status.direction_available = status.direction_locked || hold_teach_candidate_available() ||
+        (!hold_teach_direction_pending_ && calibrated_ && hold_force_available() &&
+        motion_feedback_fresh() && !teach_exit_tare_pending_ &&
         norm(filtered_wrench_) >= direction_confirmation_force_n());
       status.ready = hold_ready();
     }
@@ -2795,7 +2856,7 @@ private:
           status.message = "等待示教退出后的静止反馈";
         } else if (hold_teach_direction_ambiguous_) {
           status.message = "受力方向不稳定，等待确认牵引方向";
-        } else if (hold_teach_load_detected()) {
+        } else if (hold_teach_load_detected() && !hold_teach_candidate_available()) {
           status.message = "正在确认拖拽后的牵引方向";
         } else if (controller_stop_count_ > 0) {
           status.message = "正在确认伺服停止";
@@ -2927,8 +2988,14 @@ private:
   bool hold_forward_direction_valid_ = false;
   bool hold_driver_feedback_ready_ = false;
   int8_t hold_direction_ = 0;
+  struct HoldTeachSample
+  {
+    std::chrono::steady_clock::time_point received_at;
+    Vec3 force;
+  };
   uint64_t hold_teach_sample_sequence_ = 0;
-  std::vector<Vec3> hold_teach_samples_;
+  std::deque<HoldTeachSample> hold_teach_samples_;
+  std::optional<Vec3> hold_teach_candidate_;
   std::chrono::steady_clock::time_point hold_teach_stationary_since_{};
   std::chrono::steady_clock::time_point hold_teach_direction_started_{};
   bool hold_teach_direction_ambiguous_ = false;

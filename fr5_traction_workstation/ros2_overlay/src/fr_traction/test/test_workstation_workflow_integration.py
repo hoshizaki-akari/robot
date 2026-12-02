@@ -835,7 +835,8 @@ def test_hold_teach_preserves_zero_and_relocks_existing_load_without_search(held
     robot.pump(0.3)
     assert not robot.status.ready
     robot.linear_speed = 0.0
-    robot.wait(lambda: robot.status.ready and robot.status.direction_locked)
+    robot.wait(lambda: robot.status.ready and robot.status.direction_available)
+    assert not robot.status.direction_locked
     assert robot.status.actual_force_n > 7.5
     assert robot.calibration_events == 1
     robot.pump(0.2)
@@ -852,7 +853,7 @@ def test_hold_teach_preserves_zero_and_relocks_existing_load_without_search(held
 
 
 @pytest.mark.parametrize("first_pedal", [-1, 1])
-def test_hold_teach_reuses_new_taut_direction_on_either_pedal(tmp_path, first_pedal):
+def test_hold_teach_refreshes_taut_direction_until_either_pedal_locks_it(tmp_path, first_pedal):
     robot = WorkflowHarness(tmp_path, hold_to_move=True, pose_compensation=True, hold_thresholds=None)
     try:
         robot.offset = (0.0, 0.0, 0.0)
@@ -876,16 +877,34 @@ def test_hold_teach_reuses_new_taut_direction_on_either_pedal(tmp_path, first_pe
         # The rope becomes taut only after the initial exit window. The
         # refreshed direction must be usable without a tool-axis search.
         robot.force = (0.0, 6.0, 0.0)
-        robot.wait(lambda: robot.status.ready and robot.status.direction_locked)
+        robot.wait(lambda: robot.status.ready and robot.status.direction_available)
+        assert not robot.status.direction_locked
         assert robot.status.hold_reverse_available
         assert close_direction(vector(robot.status.locked_direction_base), (0.0, 1.0, 0.0))
+
+        # Tension still points elsewhere by the time the first pedal is used.
+        robot.force = (0.0, 0.0, 6.0)
+        robot.wait(lambda: robot.status.ready and robot.status.direction_available and
+                   close_direction(vector(robot.status.locked_direction_base), (0.0, 0.0, 1.0)))
+        assert not robot.status.direction_locked
+        assert robot.status.hold_direction == 0
         restart_at = time.monotonic()
         for pedal in (first_pedal, -first_pedal):
             robot.hold_intent = pedal
-            robot.wait(lambda: pedal * robot.twists[-1][1].linear.y > 0.04)
+            # With the harness's identity tool orientation, the controller's
+            # existing tool-Z sign correction inverts the manager's Z command.
+            robot.wait(lambda: robot.status.direction_locked and
+                       -pedal * robot.twists[-1][1].linear.z > 0.04)
+            command = robot.commands[-1][1]
+            assert command.mode == TractionCommand.HOLD_JOG
+            assert close_direction(vector(command.locked_direction_base), (0.0, 0.0, float(pedal)))
             assert abs(robot.twists[-1][1].linear.x) < 0.001
+            assert abs(robot.twists[-1][1].linear.y) < 0.001
+            assert close_direction(vector(robot.status.hold_recorded_direction_base), (0.0, 0.0, 1.0))
             robot.hold_intent = 0
             robot.wait(lambda: robot.status.ready and robot.status.hold_direction == 0)
+            robot.force = (0.0, 6.0, 0.0)
+            robot.wait(lambda: robot.status.fy > 5.0)
         assert all(command.mode != TractionCommand.DIRECTION_SEARCH
                    for stamp, command in robot.commands if stamp > restart_at)
         assert robot.calibration_events == 1

@@ -1,6 +1,8 @@
 """Read only SDK state snapshots; never construct a robot or ROS node."""
 from types import SimpleNamespace
 
+import pytest
+
 from test_native_drag_driver import Fr5DirectDriver, OldSdk, fake_driver, module
 
 
@@ -67,6 +69,25 @@ def test_automatic_servo_state_four_and_trailing_packets_are_not_physical_teach(
     assert len(driver.events) == 1
 
 
+@pytest.mark.parametrize("physical", [False, True])
+def test_manual_state_four_directly_after_servo_is_checked_for_physical_teach(physical):
+    driver = setup()
+    driver._servo_enabled = True
+    driver._robot.robot_state_pkg.robot_mode = 0
+    observe(driver, 4)
+    driver._servo_enabled = False
+    driver._robot.robot_state_pkg.robot_mode = 1
+    driver._last_realtime_state_at = 100.0
+    driver._query_physical_teach = lambda: physical
+    observe(driver, 4)
+    assert not driver._physical_teach_reported
+    Fr5DirectDriver._poll_ambiguous_physical_teach(driver, 100.0)
+    assert driver._physical_teach_reported is physical
+    observe(driver, 1)
+    observe(driver, 1)
+    assert len(driver.events) == int(physical)
+
+
 def test_exit_can_report_running_while_settling_and_invalid_force_waits_for_a_new_packet():
     driver = setup()
     observe(driver, 4)
@@ -94,11 +115,11 @@ def test_native_drag_requires_a_confirmed_physical_switch_before_emitting_teach_
     driver._last_realtime_state_at = 100.0
     driver._query_physical_teach = lambda: False
     observe(driver, 4)
-    Fr5DirectDriver._poll_physical_teach_during_native(driver, 100.0)
+    Fr5DirectDriver._poll_ambiguous_physical_teach(driver, 100.0)
     assert not driver.events
     assert not driver._physical_teach_reported
     driver._query_physical_teach = lambda: True
-    Fr5DirectDriver._poll_physical_teach_during_native(driver, 100.2)
+    Fr5DirectDriver._poll_ambiguous_physical_teach(driver, 100.2)
     assert driver._physical_teach_reported
     # Even before native OFF is acknowledged, the confirmed switch overrides
     # the local native ownership flag. Exiting is observed exactly once.
@@ -120,8 +141,8 @@ def test_native_teach_probe_is_rate_limited_and_failure_never_invents_a_teach_ex
         raise TimeoutError("bounded read timeout")
 
     driver._query_physical_teach = unavailable
-    Fr5DirectDriver._poll_physical_teach_during_native(driver, 100.0)
-    Fr5DirectDriver._poll_physical_teach_during_native(driver, 100.05)
+    Fr5DirectDriver._poll_ambiguous_physical_teach(driver, 100.0)
+    Fr5DirectDriver._poll_ambiguous_physical_teach(driver, 100.05)
     assert len(calls) == 1
     assert not driver._hardware_fault_latched
     assert not driver._physical_teach_reported

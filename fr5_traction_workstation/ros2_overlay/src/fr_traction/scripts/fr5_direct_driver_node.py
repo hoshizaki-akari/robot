@@ -1887,8 +1887,11 @@ class Fr5DirectDriver(Node):
             raise RuntimeError(f"Invalid physical teach-switch status: {result}")
         return bool(int(result[1]))
 
-    def _poll_physical_teach_during_native(self, now):
-        if not self._native_drag_active or getattr(self, "_native_physical_teach_confirmed", False):
+    def _poll_ambiguous_physical_teach(self, now):
+        # A manual state-4 frame can follow an automatic servo state-4 frame
+        # with no intervening idle frame to clear the trailing-frame mask.
+        need_probe = self._native_drag_active or getattr(self, "_teach_drag_ignore_until_clear", False)
+        if not need_probe or getattr(self, "_teach_drag_seen", False):
             return
         state = self._robot.robot_state_pkg
         if (int(getattr(state, "robot_state", 1)) != 4 or int(state.robot_mode) != 1
@@ -1908,7 +1911,7 @@ class Fr5DirectDriver(Node):
                 self._teach_probe_warned = True
             return
         if physical:
-            self._native_physical_teach_confirmed = True
+            self._native_physical_teach_confirmed = self._native_drag_active
             self._teach_drag_ignore_until_clear = False
             self._teach_drag_seen = True
             self._teach_drag_motion_blocked = True
@@ -2448,9 +2451,8 @@ class Fr5DirectDriver(Node):
         dt = now - self._last_tick
         self._last_tick = now
         try:
-            # Only ambiguous native-drag frames need this bounded RPC. Servo
-            # motion uses the realtime manual-mode edge with no extra query.
-            Fr5DirectDriver._poll_physical_teach_during_native(self, now)
+            # Only ambiguous manual/state-4 frames use the bounded read RPC.
+            Fr5DirectDriver._poll_ambiguous_physical_teach(self, now)
             self._send_motion(now, dt)
         except Exception as error:  # noqa: BLE001  # Hardware faults must latch health loss.
             self.get_logger().error(str(error))
