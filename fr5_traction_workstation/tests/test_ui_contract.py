@@ -12,11 +12,15 @@ class UiContractTest(unittest.TestCase):
         self.assertEqual(["increaseBtn", "decreaseBtn"], action_ids)
         for label in ("加力", "减力", "重新校准", "恢复设备", "参数设置", "加减力速度（mm/s）"):
             self.assertIn(label, page)
-        for removed in ("id=\"targetForceVal\"", "id=\"forceCanvas\"",
-                        "id=\"emergencyBtn\"", "id=\"startBtn\"", "id=\"stopBtn\"", "data-mode="):
+        for removed in ('id="targetForceVal"', 'id="forceCoverage"', 'id="currentUser"',
+                        'id="currentRole"', 'id="emergencyBtn"', 'id="startBtn"', 'id="stopBtn"', 'data-mode='):
             self.assertNotIn(removed, page)
+        left_panel = page.split('<section class="left-area">', 1)[1].split('</section>', 1)[0]
+        self.assertIn('<canvas id="forceCanvas"', left_panel)
+        self.assertIn('id="actualForceVal">—', page)
         self.assertIn('<progress class="force-bar" id="actualForceBar"', page)
-        self.assertIn('id="actualForceVal">0.0', page)
+        self.assertNotIn('实时合力', page)
+        self.assertNotIn('实时力曲线', page)
         self.assertIn("robotViewer", page)
         self.assertRegex(page, r'/assets/090105\.js\?v=[^"\s]+')
 

@@ -44,11 +44,6 @@
     .nav-btn:hover { background: rgba(255,255,255,.24); }
     .nav-btn.shutdown { border-color: rgba(254,202,202,.55); background: rgba(220,38,38,.28); }
     .nav-btn.shutdown:hover { background: rgba(220,38,38,.48); }
-    .user-chip {
-      display: flex; align-items: center; gap: 8px; padding: 7px 12px;
-      border-radius: 8px; background: rgba(255,255,255,.1); font-size: 14px;
-    }
-    .role-tag { padding: 2px 7px; border-radius: 10px; background: #dbeafe; color: #1d4ed8; font-size: 12px; }
 
     .main-container {
       height: calc(100% - 64px); display: grid;
@@ -71,14 +66,18 @@
     .status.running { color: #f59e0b; }
     .status.offline { color: var(--red); }
 
-    .arm-panel { flex: 1.05; background: #323232; min-height: 0; }
+    .arm-panel { flex: 1; background: #323232; min-height: 0; }
     .arm-panel .card-title { color: #fff; }
     .arm-img-wrap { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
     .arm-img-wrap img { width: 100%; height: 100%; object-fit: contain; }
-    #robotViewer { width: 100%; height: 100%; min-height: 180px; }
+    #robotViewer { width: 100%; height: 100%; }
     #robotViewer canvas { display: block; width: 100%; height: 100%; }
     .image-fallback { color: #cbd5e1; text-align: center; line-height: 1.8; }
     .image-fallback strong { display: block; color: #fff; font-size: 26px; }
+
+    .force-chart-panel { flex: 0 0 clamp(146px, 30%, 300px); }
+    .force-chart-plot { flex: 1; min-height: 0; position: relative; margin: 7px 8px 5px; }
+    #forceCanvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 
     .operation-panel { flex: 1; min-height: 0; }
     .operation-title { flex: 0 0 48px; justify-content: flex-end; }
@@ -95,18 +94,26 @@
     #tensionState.tight { color: var(--green); }
     .force-adjustment {
       flex: 1; min-height: 0; margin: 0 20px 12px;
-      display: flex; flex-direction: column; justify-content: center; gap: 25px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 25px;
     }
     .force-number { display: flex; align-items: baseline; justify-content: center; color: #1455d9; }
-    .force-value { font-size: clamp(72px, 10vw, 144px); font-weight: 900; line-height: .9; }
+    .force-value { font-size: clamp(72px, 10vw, 144px); font-weight: 900; font-variant-numeric: tabular-nums; line-height: .9; }
     .force-unit { font-size: clamp(34px, 3.8vw, 62px); font-weight: 900; margin-left: 10px; }
+    .force-meter { position: relative; width: 100%; }
     .force-bar {
       display: block; appearance: none; border: 0; width: 100%; height: 32px;
-      border-radius: 18px; background: #dbe7f3; overflow: hidden;
+      border-radius: 18px; overflow: hidden; background: #dbe7f3;
     }
     .force-bar::-webkit-progress-bar { background: #dbe7f3; }
     .force-bar::-webkit-progress-value { background: #267cf5; }
     .force-bar::-moz-progress-bar { background: #267cf5; }
+    .force-meter::after {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background:
+        linear-gradient(#fff9, #fff9) 33.333% 0 / 1px 100% no-repeat,
+        linear-gradient(#fff9, #fff9) 66.667% 0 / 1px 100% no-repeat,
+        linear-gradient(#fff9, #fff9) 83.333% 0 / 1px 100% no-repeat;
+    }
     .control-grid {
       flex: 0 0 144px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px; min-width: 0; padding: 0 20px 16px;
@@ -180,7 +187,6 @@
       .top-bar { padding: 0 10px; gap: 8px; }
       .top-bar h1 { font-size: 18px; }
       .top-right { gap: 6px; }
-      .user-chip { display: none; }
       .nav-btn { padding: 8px; font-size: 13px; }
       .main-container { grid-template-columns: minmax(190px, 34%) minmax(0, 1fr); gap: 9px; padding: 9px; }
       .compact-status { gap: 8px; font-size: 12px; flex-wrap: wrap; justify-content: end; }
@@ -192,10 +198,12 @@
       .btn-icon { width: 32px; height: 32px; flex-basis: 32px; }
     }
     @media (max-width: 640px) {
+      html, body { overflow: auto; }
+      .top-bar { height: auto; min-height: 64px; flex-wrap: wrap; gap: 4px; padding: 8px 10px; }
       .top-bar h1 { font-size: 15px; letter-spacing: 0; }
       .brand-icon, .nav-icon { display: none; }
-      .main-container { grid-template-columns: 1fr; grid-template-rows: minmax(85px, 1fr) minmax(215px, 2fr); }
-      #robotViewer { min-height: 0; }
+      .top-right { flex-wrap: wrap; }
+      .main-container { height: auto; grid-template-columns: 1fr; grid-template-rows: minmax(300px, 46vh) minmax(300px, 44vh); }
     }
   </style>
 </head>
@@ -210,7 +218,6 @@
       <h1>骨伤牵引机器人工作站</h1>
     </div>
     <div class="top-right">
-      <div class="user-chip"><span id="currentUser">本机操作员</span><span class="role-tag" id="currentRole">本地操作</span></div>
       <button class="nav-btn recovery slot-hidden" id="recoverBtn" disabled title="确认实体保护已解除后恢复设备；恢复后不会自动开始"><span>恢复设备</span></button>
       <button class="nav-btn" id="prepareBtn" disabled title="仅在牵引带松弛且机械臂静止时重新校准"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="7"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5M9 12h6M12 9v6"/></svg></span><span>重新校准</span></button>
       <button class="nav-btn" id="settingsBtn">参数设置</button>
@@ -229,6 +236,11 @@
           <div id="robotViewer" aria-label="FR5机械臂实时姿态"></div>
         </div>
       </div>
+      <figure class="card force-chart-panel">
+        <div class="force-chart-plot">
+          <canvas id="forceCanvas" role="img" aria-label="最近 60 秒的受力变化，单位牛顿"></canvas>
+        </div>
+      </figure>
     </section>
 
     <section class="right-area">
@@ -237,14 +249,15 @@
           <div class="compact-status" aria-label="实时状态">
             <span class="compact-status-item"><span class="compact-status-label">任务</span><strong class="state-value" id="workStatus" role="status">等待设备连接</strong></span>
             <span class="compact-status-item"><span class="compact-status-label">牵引带</span><strong class="state-value" id="tensionState">—</strong></span>
-            <span class="compact-status-item" id="forceCoverage" hidden></span>
             <span class="compact-status-item"><span class="compact-status-label">方向</span><strong class="state-value" id="directionState">待确认</strong></span>
             <span class="compact-status-item" id="pedalStatus" hidden></span>
           </div>
         </div>
-        <div class="force-adjustment" aria-label="实际牵引力">
-          <div class="force-number"><strong class="force-value" id="actualForceVal">0.0</strong><span class="force-unit">N</span></div>
-          <progress class="force-bar" id="actualForceBar" max="100" value="0" aria-label="实际牵引力"></progress>
+        <div class="force-adjustment">
+          <div class="force-number"><strong class="force-value" id="actualForceVal">—</strong><span class="force-unit">N</span></div>
+          <div class="force-meter">
+            <progress class="force-bar" id="actualForceBar" max="100" value="0" aria-label="受力进度" aria-valuetext="暂无受力反馈"></progress>
+          </div>
         </div>
         <div class="control-grid" aria-label="牵引控制">
           <button class="action-btn" id="increaseBtn" type="button" aria-disabled="true" aria-pressed="false">
@@ -288,11 +301,11 @@
       <div class="modal-header"><h2>牵引记录</h2><button class="close-btn" data-close="recordsModal">×</button></div>
       <div class="modal-body">
         <div class="toolbar">
-          <div class="toolbar-left"><input id="recordSearch" placeholder="搜索编号或操作人员"><select id="recordStatusFilter"><option value="">全部状态</option><option value="已完成">已完成</option><option value="异常终止">异常终止</option></select></div>
+          <div class="toolbar-left"><input id="recordSearch" placeholder="搜索记录编号"><select id="recordStatusFilter"><option value="">全部状态</option><option value="已完成">已完成</option><option value="异常终止">异常终止</option></select></div>
           <div class="toolbar-right"><button class="secondary-btn" id="exportBtn">导出全部摘要</button></div>
         </div>
         <div class="table-wrap">
-          <table><thead><tr><th>记录编号</th><th>模式</th><th>开始时间</th><th>结束时间</th><th>操作人员</th><th>角色</th><th>平均力(N)</th><th>最大力(N)</th><th>状态</th><th>原因</th><th>导出</th></tr></thead><tbody id="recordsBody"></tbody></table>
+          <table><thead><tr><th>记录编号</th><th>模式</th><th>开始时间</th><th>结束时间</th><th>平均力(N)</th><th>最大力(N)</th><th>状态</th><th>原因</th><th>导出</th></tr></thead><tbody id="recordsBody"></tbody></table>
         </div>
       </div>
     </div>
@@ -323,6 +336,6 @@
   </script>
   <script type="module" src="/assets/robot_viewer.js?v=20260922-tool-mount-correction"></script>
   <script src="/assets/foot_pedal.js?v=hold-continuity"></script>
-  <script src="/assets/090105.js?v=hold-thresholds"></script>
+  <script src="/assets/090105.js?v=segmented-force-bar"></script>
 </body>
 </html>

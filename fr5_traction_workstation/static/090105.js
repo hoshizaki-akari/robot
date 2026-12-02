@@ -4,6 +4,7 @@ const FEEDBACK_MAX_AGE_MS = 350;
 const INPUT_LEASE_MS = 300;
 const PRESENCE_REFRESH_MS = 100;
 const INPUT_REQUEST_TIMEOUT_MS = 180;
+const FORCE_CHART_WINDOW_MS = 60_000;
 const HOLD_BUTTONS = { increaseBtn: 1, decreaseBtn: -1 };
 let pageId;
 let nextPress = 0;
@@ -25,8 +26,8 @@ let calibrated = false;
 let controllerReady = false;
 let inputFeedbackHealthy = true;
 let reverseAvailable = false;
-let forcePoseSupported = true;
-let hasDisplayedForce = false;
+const forceSamples = [];
+let forceGap = true;
 let tractionState = 0;
 let holdDirection = 0;
 let stateMessage = '';
@@ -62,7 +63,7 @@ const REASON_LABELS = {
   SWITCHED_TO_UNLOADING: '已切换卸力',
   DIRECTION_SEARCH_NO_FORCE: '未找到牵引方向。请松开，调整绳带后重新按住加力',
   DIRECTION_SEARCH_CONTACT_UNSTABLE: '搜索受力未保持稳定，已停止；请张紧绳带后重新开始',
-  DIRECTION_SEARCH_FORCE_ESTIMATE_UNCERTAIN: '受力估算接近找方向阈值，本次未锁向',
+  DIRECTION_SEARCH_FORCE_ESTIMATE_UNCERTAIN: '未能确认牵引方向，请调整绳带后重试',
   DIRECTION_SEARCH_CANCELLED: '已取消方向获取',
   DIRECTION_SEARCH_FEEDBACK_INTERRUPTED: '方向获取因反馈中断而停止',
   HOLD_JOINT_LIMIT: '已到关节提前限位',
@@ -77,7 +78,7 @@ const REASON_LABELS = {
   HOLD_PEDAL_INTERRUPTED: '踏板输入中断，已停止',
   HOLD_PEDAL_DISCONNECTED: '踏板连接中断，已停止',
   HOLD_INPUT_CONFLICT: '检测到两个冲突的操作输入，已停止',
-  HOLD_POSE_COMPENSATION_UNSUPPORTED: '当前位姿缺少力补偿样本，找方向已停止',
+  HOLD_POSE_COMPENSATION_UNSUPPORTED: '当前无法确认牵引方向，请调整绳带后重试',
   UNLOAD_STOPPED: '卸力已结束',
   DIRECTION_SEARCH_EXHAUSTED: '未检测到有效受力，请调整绳带后重试'
 };
@@ -174,13 +175,12 @@ function renderRecords() {
   const keyword = $('recordSearch').value.trim().toLowerCase();
   const status = $('recordStatusFilter').value;
   const list = records.filter(record =>
-    (!keyword || record.id.toLowerCase().includes(keyword)
-      || record.operator.toLowerCase().includes(keyword))
+    record.id.toLowerCase().includes(keyword)
     && (!status || record.status === status)
   );
   $('recordsBody').innerHTML = list.length
-    ? list.map(record => `<tr><td>${record.id}</td><td>${record.mode}</td><td>${record.start}</td><td>${record.end}</td><td>${record.operator}</td><td>${record.role}</td><td>${record.average}</td><td>${record.maximum}</td><td>${record.status}</td><td>${record.reason}</td><td><button class="secondary-btn row-export-btn" data-export-session="${record.id}">导出日志</button></td></tr>`).join('')
-    : '<tr><td colspan="11" class="empty">暂无符合条件的牵引记录</td></tr>';
+    ? list.map(record => `<tr><td>${record.id}</td><td>${record.mode}</td><td>${record.start}</td><td>${record.end}</td><td>${record.average}</td><td>${record.maximum}</td><td>${record.status}</td><td>${record.reason}</td><td><button class="secondary-btn row-export-btn" data-export-session="${record.id}">导出日志</button></td></tr>`).join('')
+    : '<tr><td colspan="9" class="empty">暂无符合条件的牵引记录</td></tr>';
 }
 
 function builtinTimeText(value) {
@@ -202,8 +202,6 @@ async function refreshHistory() {
         mode: MODE_LABELS[Number(summary.operation_mode ?? 0)] || '未知模式',
         start: builtinTimeText(summary.start_time),
         end: builtinTimeText(summary.end_time),
-        operator: summary.operator || '--',
-        role: summary.role || '系统',
         average: Number(summary.average_force_n || 0).toFixed(1),
         maximum: Number(summary.max_force_n || 0).toFixed(1),
         status: Number(summary.final_state) === 8 ? '已完成' : '异常终止',
@@ -268,8 +266,6 @@ function operationPageReady() {
 }
 
 function applyPermissions() {
-  $('currentUser').textContent = sessionUser.name;
-  $('currentRole').textContent = sessionUser.role;
   const held = inputHold.direction() || (freshFeedback() ? holdDirection : 0);
   const waitingForPage = !simulation && controllerReady && freshFeedback() &&
     holdEnabled && calibrated && held === 0 && ![0, 4, 9, 10].includes(tractionState);
@@ -379,9 +375,101 @@ function renderTension(sample, ropeSlack) {
   const tensionState = $('tensionState');
   tensionState.textContent = !hasForce ? '—' : tensionDetected ? '张紧' : '松弛';
   tensionState.classList.toggle('tight', tensionDetected);
-  const forceCoverage = $('forceCoverage');
-  forceCoverage.hidden = !hasForce || forcePoseSupported;
-  forceCoverage.textContent = '力值与松紧为模型估算';
+}
+
+function drawForceChart(now = performance.now()) {
+  const start = now - FORCE_CHART_WINDOW_MS;
+  while (forceSamples.length && forceSamples[0].at < start) forceSamples.shift();
+
+  const canvas = $('forceCanvas');
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const ratio = window.devicePixelRatio || 1;
+  const pixelWidth = Math.round(width * ratio);
+  const pixelHeight = Math.round(height * ratio);
+  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+  ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const peak = forceSamples.reduce((max, point) => Math.max(max, point.force), 4);
+  const interval = peak / 4;
+  const magnitude = 10 ** Math.floor(Math.log10(interval));
+  const tick = [1, 2, 5, 10].find(step => step * magnitude >= interval) * magnitude;
+  const top = 14;
+  const bottom = height - 23;
+  ctx.font = '12px "Microsoft YaHei", sans-serif';
+  const topLabel = `${4 * tick} N`;
+  const left = Math.max(29, Math.ceil(ctx.measureText(topLabel).width) + 10);
+  const right = width - 13;
+  const xAt = at => left + (at - start) / FORCE_CHART_WINDOW_MS * (right - left);
+  const yAt = force => bottom - force / (4 * tick) * (bottom - top);
+
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.fillStyle = '#52647d';
+  ctx.lineWidth = 1;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'right';
+  ctx.beginPath();
+  for (let index = 0; index <= 4; index++) {
+    const force = index * tick;
+    const y = yAt(force);
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.fillText(index === 4 ? topLabel : String(force), left - 6, y);
+  }
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.fillText('−60 秒', left, bottom + 13);
+  ctx.textAlign = 'center';
+  ctx.fillText('−30 秒', (left + right) / 2, bottom + 13);
+  ctx.textAlign = 'right';
+  ctx.fillText('现在', right, bottom + 13);
+
+  ctx.strokeStyle = '#1455d9';
+  ctx.fillStyle = '#1455d9';
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  let previousAt = -Infinity;
+  for (const point of forceSamples) {
+    const x = xAt(point.at);
+    const y = yAt(point.force);
+    if (point.breakBefore || point.at - previousAt >= FEEDBACK_MAX_AGE_MS) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+    previousAt = point.at;
+  }
+  ctx.stroke();
+  const latest = forceSamples.at(-1);
+  if (latest) {
+    ctx.beginPath();
+    ctx.arc(xAt(latest.at), yAt(latest.force), 3, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+}
+
+function forceBarPercent(force) {
+  if (force <= 50) return force / 50 * (100 / 3);
+  if (force <= 80) return (1 + (force - 50) / 30) * (100 / 3);
+  if (force <= 95) return (4 + (force - 80) / 15) * (100 / 6);
+  return (5 + Math.min(1, (force - 95) / 55)) * (100 / 6);
+}
+
+function renderLiveForce(sample) {
+  const now = performance.now();
+  const hasSample = Number.isFinite(sample) && sample >= 0;
+  const value = $('actualForceVal');
+  const text = hasSample ? sample.toFixed(1) : '—';
+  if (value.textContent !== text) value.textContent = text;
+  const bar = $('actualForceBar');
+  bar.value = hasSample ? forceBarPercent(sample) : 0;
+  bar.setAttribute('aria-valuetext', hasSample ? `${text} N` : '暂无受力反馈');
+  if (hasSample) forceSamples.push({ at: now, force: sample, breakBefore: forceGap });
+  forceGap = !hasSample;
+  drawForceChart(now);
 }
 
 function handleState(state) {
@@ -396,7 +484,6 @@ function handleState(state) {
   controllerReady = traction.ready === true;
   inputFeedbackHealthy = traction.hold_input_feedback_healthy !== false;
   reverseAvailable = traction.hold_reverse_available === true;
-  forcePoseSupported = traction.pose_compensation_enabled !== true || traction.pose_compensation_supported === true;
   tractionState = Number(traction.state || 0);
   stateMessage = String(traction.message || '');
   const direction = Number(traction.hold_direction);
@@ -419,19 +506,13 @@ function handleState(state) {
     ? traction.locked_direction_base : null;
   window.updateTractionDirection?.(dataOnline ? lockedDirection : null);
 
-  const sample = traction.actual_force_n;
+  const sample = dataOnline && stateMessage !== '等待新鲜力反馈' &&
+    !['WRENCH_TIMEOUT', 'WRENCH_INVALID'].includes(traction.fault_code) ? traction.actual_force_n : null;
   if (simulation && Number.isFinite(state.simulation_position_mm)) {
     const previewTravel = $('previewTravel');
     if (previewTravel) previewTravel.textContent = state.simulation_position_mm.toFixed(1);
   }
-  if (dataOnline && holdDirection !== 0 && Number.isFinite(sample) && sample >= 0) {
-    hasDisplayedForce = true;
-    $('actualForceVal').textContent = sample.toFixed(1);
-    const bar = $('actualForceBar');
-    bar.value = Math.min(Number(bar.max) || 100, sample);
-  } else if (dataOnline && !forcePoseSupported && !hasDisplayedForce) {
-    $('actualForceVal').textContent = '—';
-  }
+  renderLiveForce(sample);
   renderTension(sample, traction.hold_rope_slack);
   $('directionState').textContent = !dataOnline ? '—' : tractionState === 3 ? '正在获取方向' :
     traction.direction_locked ? '已锁定' : traction.direction_available ? '方向可用' : '待确认';
@@ -450,7 +531,7 @@ function handleState(state) {
       }
     }
     else if (tractionState === 10) label = '已急停';
-    else if (!holdEnabled) label = '等待双踏板控制器';
+    else if (!holdEnabled) label = '等待设备就绪';
     else if (isTeaching()) label = stateMessage || '实体拖动示教';
     else if (tractionState === 3 && holdDirection !== 0) label = '正在寻找牵引方向';
     else if (holdDirection !== 0) label = holdDirection > 0 ? '正在加力' : '正在减力';
@@ -469,6 +550,7 @@ function handleState(state) {
 function loseFeedback() {
   lastStateAt = -Infinity;
   dataOnline = false;
+  renderLiveForce(null);
   renderTension();
   $('pedalStatus').hidden = true;
   stopLocalInput();
@@ -654,5 +736,10 @@ setInterval(() => {
 setInterval(() => {
   if (!$('recordsModal').classList.contains('hidden')) void refreshHistory();
 }, 2000);
+setInterval(() => {
+  if (!dataOnline && forceSamples.length) drawForceChart();
+}, 1000);
+window.addEventListener('resize', () => drawForceChart());
+drawForceChart();
 applyPermissions();
 connectStateStream();

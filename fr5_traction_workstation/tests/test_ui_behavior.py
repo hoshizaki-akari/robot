@@ -14,6 +14,12 @@ HARNESS = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const elements = new Map();
+const plot = [];
+const canvasContext = {
+  setTransform() {}, clearRect() { plot.length = 0; }, measureText(text) { return {width: text.length * 7}; },
+  beginPath() {}, moveTo() { plot.push('move'); }, lineTo() { plot.push('line'); }, stroke() {},
+  fillText(text) { plot.push(text); }, arc() {}, fill() {}
+};
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
     max: 100, value: '', disabled: false, hidden: id === 'pedalStatus', textContent: '', title: '', listeners: {},
@@ -25,6 +31,9 @@ function element(id) {
     addEventListener(name, handler) { this.listeners[name] = handler; },
     setPointerCapture(id) { this.capturedPointer = id; },
     reportValidity() { return true; }
+  });
+  if (id === 'forceCanvas') Object.assign(elements.get(id), {
+    clientWidth: 350, clientHeight: 140, getContext() { return canvasContext; }
   });
   return elements.get(id);
 }
@@ -55,7 +64,7 @@ async function advance(ms) {
   await flush();
 }
 const sandbox = {
-  console, assert, requestLog, socketLog, advance, flush, AbortController,
+  console, assert, requestLog, socketLog, plot, advance, flush, AbortController,
   pauseTimers: () => callbacks.clear(),
   Date: class extends Date { static now() { return now; } },
   performance: { now: () => now },
@@ -128,22 +137,20 @@ class UiBehaviorTest(unittest.TestCase):
           feedback({...estimate, actual_force_n: 0.4}, {simulation: true});
           assert.equal($('tensionState').textContent, '松弛');
           assert.equal(canStart(1), true);
-          assert.equal($('forceCoverage').hidden, false);
+          assert.equal($('actualForceVal').textContent, '0.4');
           feedback({...estimate, actual_force_n: 4.3, hold_direction: 1});
           assert.equal($('tensionState').textContent, '张紧');
           assert.equal($('actualForceVal').textContent, '4.3');
-          assert.match($('forceCoverage').textContent, /估算/);
           feedback({...estimate, actual_force_n: 0.4});
           assert.equal($('tensionState').textContent, '松弛');
-          assert.equal($('actualForceVal').textContent, '4.3');
+          assert.equal($('actualForceVal').textContent, '0.4');
           feedback({...estimate, actual_force_n: 1.1});
           assert.equal($('tensionState').textContent, '张紧');
           await advance(400);
           assert.equal($('tensionState').textContent, '—');
-          assert.equal($('forceCoverage').hidden, true);
+          assert.equal($('actualForceVal').textContent, '—');
           feedback({...supported, actual_force_n: 0.4});
           assert.equal($('tensionState').textContent, '松弛');
-          assert.equal($('forceCoverage').hidden, true);
         """)
 
     def test_pedal_status_is_independent_of_robot_connection_and_expires(self):
@@ -176,22 +183,60 @@ class UiBehaviorTest(unittest.TestCase):
           assert.equal($('increaseBtn').attributes['aria-disabled'], 'true');
         """)
 
-    def test_actual_force_and_bar_update_only_during_motion(self):
+    def test_live_force_updates_at_rest_and_during_motion_without_gating_controls(self):
         run_page(self, r"""
-          $('actualForceVal').textContent = '0.0';
           await readyFeedback({ actual_force_n: 8.0, hold_reverse_available: false });
-          assert.equal($('actualForceVal').textContent, '0.0');
+          assert.equal($('actualForceVal').textContent, '8.0');
           assert.equal($('decreaseBtn').attributes['aria-disabled'], 'true');
           feedback({ hold_direction: 1, state: 3, actual_force_n: 1.05 });
           assert.equal($('workStatus').textContent, '正在寻找牵引方向');
           assert.equal($('actualForceVal').textContent, '1.1');
-          feedback({ hold_direction: 1, state: 6, actual_force_n: 105.5 });
+          feedback({ hold_direction: -1, state: 7, actual_force_n: 105.5 });
           assert.equal($('actualForceVal').textContent, '105.5');
-          assert.equal($('actualForceBar').value, 100);
+          assert.ok(plot.includes('200 N'));
+          feedback({ actual_force_n: 110.2, state: 11 });
+          assert.equal($('actualForceVal').textContent, '110.2');
+          await readyFeedback({ actual_force_n: 105.5 });
+          assert.equal($('increaseBtn').attributes['aria-disabled'], 'false');
           feedback({ actual_force_n: 4 });
           assert.equal($('workStatus').textContent, '等待牵引');
-          assert.equal($('actualForceVal').textContent, '105.5');
-          assert.equal($('actualForceBar').value, 100);
+          assert.equal($('actualForceVal').textContent, '4.0');
+          assert.equal(holdCalls().length, 0);
+        """)
+
+    def test_force_chart_breaks_on_missing_feedback_and_ages_out_old_samples(self):
+        run_page(self, r"""
+          feedback({ actual_force_n: 5 });
+          await advance(100);
+          feedback({ actual_force_n: 6 });
+          assert.equal(plot.slice(-2).join(','), 'move,line');
+          await advance(100);
+          feedback({ actual_force_n: 6, message: '等待新鲜力反馈' });
+          assert.equal($('actualForceVal').textContent, '—');
+          await advance(100);
+          feedback({ actual_force_n: 7 });
+          assert.equal(plot.slice(-3).join(','), 'move,line,move');
+          feedback({ actual_force_n: 7 }, { connected: false });
+          assert.equal($('actualForceVal').textContent, '—');
+          await advance(61_000);
+          assert.equal(forceSamples.length, 0);
+          assert.ok(plot.includes('现在'));
+        """)
+
+    def test_force_bar_uses_four_segments_and_saturates_at_150_n(self):
+        run_page(self, r"""
+          const bar = $('actualForceBar');
+          for (const [force, fill] of [[0, 0], [25, 1/6], [50, 1/3], [65, 1/2], [80, 2/3],
+            [87.5, 3/4], [95, 5/6], [100, 28/33], [122.5, 11/12], [150, 1], [180, 1]]) {
+            feedback({ actual_force_n: force });
+            assert.ok(Math.abs(bar.value - fill * 100) < 1e-9, force + ' N');
+            assert.equal($('actualForceVal').textContent, force.toFixed(1));
+          }
+          assert.equal(bar.attributes['aria-valuetext'], '180.0 N');
+          feedback({}, { connected: false });
+          assert.equal(bar.value, 0);
+          assert.equal(bar.attributes['aria-valuetext'], '暂无受力反馈');
+          assert.equal(holdCalls().length, 0);
         """)
 
     def test_button_renews_only_while_pressed_and_releases_outside(self):
