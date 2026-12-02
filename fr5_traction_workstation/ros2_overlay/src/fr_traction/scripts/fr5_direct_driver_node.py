@@ -23,7 +23,7 @@ from geometry_msgs.msg import Twist, TwistStamped, Vector3, Wrench, WrenchStampe
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Int8
+from std_msgs.msg import Bool, Empty, Int8
 from std_srvs.srv import Trigger
 
 
@@ -203,6 +203,14 @@ class _TimeoutTransport(xmlrpc.client.Transport):
 # installed ROS message. The rebuilt interface defines this exact constant.
 _HOLD_JOG = getattr(TractionCommand, "HOLD_JOG", 8)
 _HOLD_MOTION_MODES = (_HOLD_JOG, TractionCommand.DIRECTION_SEARCH)
+
+
+class _ServoConnectTimeout(RuntimeError):
+    """TCP connect failed before sending a ServoCart request."""
+
+
+class _RealtimeStateStale(RuntimeError):
+    pass
 _HOLD_INTENT_MAX_AGE_S = 0.20
 
 
@@ -425,6 +433,9 @@ class Fr5DirectDriver(Node):
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         self._manual_handoff_pub.publish(Int8(data=0))
+        self._command_link_recovered_pub = self.create_publisher(
+            Empty, "/controller_manager/command_link_recovered", 10
+        )
         self._robot_mode_pub = self.create_publisher(Int8, "/controller_manager/robot_mode", 1)
         self._wrench_pub = self.create_publisher(
             WrenchStamped, "/controller_manager/wrench", 10
@@ -572,6 +583,9 @@ class Fr5DirectDriver(Node):
         self._manual_retry_at = None
         self._manual_retry_delay_s = 2.0
         self._manual_retry_confirm_after = 0.0
+        self._command_fault_at = None
+        self._command_handoff_at = None
+        self._command_still_since = None
         self._servo_stop_failed = False
         self._motion_recovery_generation = 0
         self._motion_recovery_active = False
@@ -597,6 +611,8 @@ class Fr5DirectDriver(Node):
         self._latest_wrench = None
         self._last_realtime_state = None
         self._last_realtime_state_at = 0.0
+        self._recovery_frame = None
+        self._recovery_blocked_at = 0.0
         self._zero_pose = self._load_zero_pose()
         self._pretraction_pose = None
         self._pretraction_joints = None
@@ -1439,10 +1455,66 @@ class Fr5DirectDriver(Node):
         error = self._select_motion_mode(1)
         if error is None:
             self._manual_retry_at = None
+            Fr5DirectDriver._confirm_command_handoff(self)
             Fr5DirectDriver._report_manual_handoff(self, 2 if self._hardware_fault_latched else 0)
             self.get_logger().info("FR5 returned to manual mode after deferred handoff.")
         else:
             self.get_logger().warning(f"Deferred manual handoff: {error}")
+
+    @staticmethod
+    def _recovery_protection_clear(state):
+        return all(getattr(state, field, None) == 0 for field in (
+            "EmergencyStop", "main_code", "sub_code", "safety_stop0_state", "safety_stop1_state",
+            "collisionState",
+        ))
+
+    def _confirm_command_handoff(self):
+        if getattr(self, "_command_fault_at", None) is not None:
+            self._command_handoff_at = time.monotonic()
+            self._command_still_since = None
+
+    def _try_command_link_recovery(self):
+        fault_at = getattr(self, "_command_fault_at", None)
+        if fault_at is None or self._command_handoff_at is None:
+            return
+        if self._recovery_blocked_at >= fault_at:
+            self._command_fault_at = None
+            return
+        frame = self._recovery_frame
+        now = time.monotonic()
+        if (frame is None or frame[0] <= self._command_handoff_at
+                or not 0.0 <= now - frame[0] <= self._command_timeout
+                or self._hold_intent_direction != 0 or self._servo_enabled
+                or self._servo_cleanup_pending or self._servo_stop_failed
+                or self._native_drag_active or self._force_reference_custom_active
+                or self._return_active or self._auto_tension_active
+                or self._physical_teach_reported):
+            self._command_still_since = None
+            return
+        _, state = frame
+        joints, tcp = state.actual_qd[:], state.actual_TCP_Speed[:]
+        if (not Fr5DirectDriver._recovery_protection_clear(state)
+                or state.robot_mode != 1 or state.robot_state != 1 or state.program_state != 1
+                or state.ft_sensor_active != 1
+                or len(joints) != 6 or len(tcp) != 6
+                or not all(math.isfinite(speed) for speed in (*joints, *tcp))
+                or math.hypot(*map(math.radians, joints)) > 0.02
+                or math.hypot(*tcp[:3]) > 2.0 or math.hypot(*map(math.radians, tcp[3:])) > 0.02):
+            self._command_still_since = None
+            return
+        if self._command_still_since is None:
+            self._command_still_since = frame[0]
+        if frame[0] - self._command_still_since < 1.0 or self._recovery_blocked_at >= fault_at:
+            return
+        # Clear only the local latches raised by this TCP fault and its stop
+        # sequence. The next deliberate press uses the normal enable path.
+        self._command_fault_at = None
+        self._hardware_emergency_latched = False
+        self._hardware_fault_latched = False
+        self._hold_input_armed = False
+        self._publish_health(True)
+        self._command_link_recovered_pub.publish(Empty())
+        self.get_logger().info("FR5 command link recovered after confirmed servo stop and standstill.")
 
     def _ensure_enabled_for_motion(self, mode):
         """Enable only for a requested motion, never for passive manual recovery."""
@@ -1469,6 +1541,7 @@ class Fr5DirectDriver(Node):
     def _on_hardware_emergency_stop(self, _request, response):
         # Latch locally before the first RPC so no later controller request can
         # restart motion while the hardware stop sequence is still executing.
+        self._command_fault_at = None
         self._hardware_emergency_latched = True
         self._manual_retry_at = None
         self._fault_manual_handoff_pending = False
@@ -1543,6 +1616,7 @@ class Fr5DirectDriver(Node):
         return response
 
     def _on_hardware_emergency_recover(self, _request, response):
+        self._command_fault_at = None
         if self._native_drag_active or self._force_reference_custom_active:
             code = self._stop_native_drag_best_effort("hardware recovery")
             if code != 0:
@@ -1942,7 +2016,7 @@ class Fr5DirectDriver(Node):
         if not available or state is previous:
             since = self._last_realtime_state_at if previous is not None else self._feedback_started_at
             if now - since > self._realtime_state_timeout_s:
-                raise RuntimeError("FR5 realtime state stream is stale")
+                raise _RealtimeStateStale("FR5 realtime state stream is stale")
             return None
         joints = [state.jt_cur_pos[index] for index in range(6)]
         pose = [state.tl_cur_pos[index] for index in range(6)]
@@ -2100,7 +2174,11 @@ class Fr5DirectDriver(Node):
             feedback_age = f"{failed_at - feedback_at:.3f} s" if feedback_at else "unavailable"
             stage = getattr(getattr(self, "_command_transport", None), "stage", "unknown")
             self._reset_command_proxy()
-            raise RuntimeError(
+            failure = (
+                _ServoConnectTimeout if stage == "TCP connect" and isinstance(error, TimeoutError)
+                else RuntimeError
+            )
+            raise failure(
                 f"FR5 ServoCart mode {mode} through port 20003 failed after "
                 f"{elapsed:.3f} s: {error}; phase={stage}; realtime port 20004 feedback age: {feedback_age}; "
                 f"{Fr5DirectDriver._cartesian_tracking_feedback(self)}"
@@ -2479,6 +2557,10 @@ class Fr5DirectDriver(Node):
                 state_snapshot = self._read_realtime_state(now)
                 if state_snapshot is not None:
                     joints, pose, speeds, wrench, tcp_speed = state_snapshot
+                    state = self._last_realtime_state
+                    if not Fr5DirectDriver._recovery_protection_clear(state):
+                        self._recovery_blocked_at = now
+                    self._recovery_frame = (now, state)
                     self._latest_joints, self._latest_pose = list(joints), list(pose)
                     self._latest_joint_speeds = list(speeds)
                     self._latest_wrench = list(wrench)
@@ -2494,6 +2576,8 @@ class Fr5DirectDriver(Node):
                 # No new packet means no new health confirmation. The manager
                 # will use the last real feedback timestamp for stale detection.
             except Exception as error:  # noqa: BLE001  # Hardware faults must latch health loss.
+                if not isinstance(error, _RealtimeStateStale):
+                    self._recovery_blocked_at = now
                 self._hardware_fault_latched = True
                 self._publish_health(False)
                 if not feedback_fault_reported:
@@ -2534,6 +2618,7 @@ class Fr5DirectDriver(Node):
             self._fault_manual_handoff_pending = False
             restored = self._restore_manual_after_hold_stop(allow_latched_fault=True)
             if restored is True:
+                Fr5DirectDriver._confirm_command_handoff(self)
                 Fr5DirectDriver._report_manual_handoff(self, 2)
             elif restored is False:
                 if not self._hardware_emergency_latched:
@@ -2543,6 +2628,7 @@ class Fr5DirectDriver(Node):
         if manual_retry_at is not None and now >= manual_retry_at:
             Fr5DirectDriver._retry_manual_handoff(self, now)
             now = time.monotonic()
+        Fr5DirectDriver._try_command_link_recovery(self)
         dt = now - self._last_tick
         self._last_tick = now
         try:
@@ -2551,6 +2637,15 @@ class Fr5DirectDriver(Node):
             self._send_motion(now, dt)
         except Exception as error:  # noqa: BLE001  # Hardware faults must latch health loss.
             self.get_logger().error(str(error))
+            frame = getattr(self, "_recovery_frame", None)
+            now = time.monotonic()
+            self._command_fault_at = now if (
+                isinstance(error, _ServoConnectTimeout) and self._hold_to_move and self._servo_enabled
+                and not self._hardware_fault_latched and not self._hardware_emergency_latched
+                and frame is not None and 0.0 <= now - frame[0] <= self._command_timeout
+                and Fr5DirectDriver._recovery_protection_clear(frame[1])
+            ) else None
+            self._command_handoff_at = None
             Fr5DirectDriver._stop_on_driver_fault(self, "motion fault")
 
     def destroy_node(self):

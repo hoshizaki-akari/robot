@@ -32,7 +32,7 @@ from rclpy.context import Context
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Int8
+from std_msgs.msg import Bool, Empty, Int8
 from std_srvs.srv import Trigger
 
 # Imports do not initialize DDS. Force isolation before any context or child.
@@ -92,6 +92,7 @@ class WorkflowHarness:
         self.linear_speed = 0.0
         self.native_stop_entered = threading.Event()
         self.wrench_paused = False
+        self.hardware_healthy = True
         self.allow_fault = False
         self.offset = (12.0, -3.0, 6.0)
         self.force = (0.0, 0.0, 0.0)
@@ -125,6 +126,9 @@ class WorkflowHarness:
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
         self.health_pub = self.node.create_publisher(Bool, "/test/hardware_healthy", health_qos)
+        self.command_link_recovered_pub = self.node.create_publisher(
+            Empty, "/controller_manager/command_link_recovered", 10
+        )
         self.physical_teach_pub = self.node.create_publisher(
             Bool, "/controller_manager/physical_teach_drag_active", health_qos)
         self.node.create_subscription(TractionStatus, "/traction/status", self.on_status, 10)
@@ -270,7 +274,7 @@ class WorkflowHarness:
         joints.position = [0.0] * 6
         joints.velocity = [self.joint_speed] * 6
         self.joint_pub.publish(joints)
-        self.health_pub.publish(Bool(data=True))
+        self.health_pub.publish(Bool(data=self.hardware_healthy))
         if self.hold_intent_pub is not None:
             if self.hold_intent is not None:
                 if self.timed_hold:
@@ -474,6 +478,35 @@ def test_hold_record_waits_for_controller_stop_result(held_workstation, accepted
     final_state = TractionStatus.COMPLETED if accepted else TractionStatus.FAULT
     assert summary["final_state"] == str(final_state)
     assert (summary["stop_reason"] == "HOLD_RELEASED") == accepted
+
+
+def test_hold_command_link_recovery_confirms_stop_and_requires_new_press(held_workstation):
+    robot = held_workstation
+    robot.force = (8.0, 0.0, 0.0)
+    robot.pump(0.25)
+    robot.hold_intent = 1
+    robot.wait(lambda: robot.status.state == TractionStatus.TRACTION)
+    robot.allow_fault = True
+    robot.switch_stop_ok = False
+    robot.hardware_healthy = False
+    robot.wait(lambda: robot.status.fault_code == "ROS2_CONTROL_ERROR")
+    robot.wait(lambda: len(robot.switch_calls) == 2)
+    robot.hardware_healthy = True
+    robot.pump(0.2)
+    assert robot.status.state == TractionStatus.FAULT
+    assert not robot.status.ready
+    robot.switch_stop_ok = True
+    robot.command_link_recovered_pub.publish(Empty())
+    robot.wait(lambda: robot.status.ready)
+    assert len(robot.switch_calls) == 3
+    assert robot.switch_calls[-1].stop_controllers
+    robot.pump(0.25)
+    assert robot.commands[-1][1].mode == TractionCommand.DISABLED
+    assert robot.status.calibrated and robot.calibration_events == 1
+    robot.hold_intent = 0
+    robot.pump(0.05)
+    robot.hold_intent = 1
+    robot.wait(lambda: robot.status.state == TractionStatus.TRACTION)
 
 
 def test_switch_service_wait_requires_a_fresh_press_when_available(held_workstation):

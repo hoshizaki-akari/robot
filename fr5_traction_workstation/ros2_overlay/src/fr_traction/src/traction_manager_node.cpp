@@ -377,6 +377,17 @@ public:
           hold_driver_feedback_ready_ = status->data;
           hold_driver_feedback_at_ = std::chrono::steady_clock::now();
         });
+      command_link_recovery_subscription_ = create_subscription<std_msgs::msg::Empty>(
+        "/controller_manager/command_link_recovered", rclcpp::QoS(10).reliable(),
+        [this](const std_msgs::msg::Empty::SharedPtr) {
+          if (state_machine_.state() == TractionState::FAULT &&
+            (fault_code_ == "ROS2_CONTROL_ERROR" || fault_code_ == "CARTESIAN_STOP_FAILED" ||
+            fault_code_ == "CARTESIAN_STOP_RESPONSE_TIMEOUT" || fault_code_ == "WRENCH_TIMEOUT" ||
+            fault_code_ == "EE_STATE_TIMEOUT"))
+          {
+            command_link_recovered_ = true;
+          }
+        });
     }
     velocity_subscription_ = create_subscription<std_msgs::msg::Float64>(
       velocity_command_topic_, rclcpp::QoS(10).reliable(),
@@ -1567,6 +1578,7 @@ private:
       return;
     }
     fault_code_.clear();
+    command_link_recovered_ = false;
     stop_reason_.clear();
     direction_locked_ = false;
     search_active_ = false;
@@ -1577,6 +1589,30 @@ private:
     response->message = emergency_recovery ?
       "急停已恢复；原校准继续有效，请主动开始新任务" :
       "故障已复位；原校准继续有效，请主动开始新任务";
+  }
+
+  void recover_command_link_fault()
+  {
+    if (!command_link_recovered_ || state_machine_.state() != TractionState::FAULT ||
+      controller_stop_count_ > 0 || !live_hardware() || !live_controller() ||
+      !hold_driver_feedback_available() || !motion_feedback_fresh() ||
+      physical_teach_active_ || teach_exit_tare_pending_ || !hold_stationary())
+    {
+      return;
+    }
+    if (hold_stop_confirmation_required_) {
+      if (age_seconds(hold_stop_last_retry_at_) >= 2.0) {
+        hold_stop_last_retry_at_ = std::chrono::steady_clock::now();
+        request_controller_stop();
+      }
+      return;
+    }
+    auto response = std::make_shared<std_srvs::srv::Trigger::Response>();
+    handle_reset_fault(response, false);
+    if (response->success) {
+      hold_armed_ = false;
+      RCLCPP_INFO(get_logger(), "FR5 command link recovered; waiting for a new press.");
+    }
   }
 
   void handle_set_target(
@@ -1939,6 +1975,7 @@ private:
       return;
     }
     fault_code_ = code;
+    command_link_recovered_ = false;
     stop_reason_ = reason;
     hold_direction_ = 0;
     hold_armed_ = false;
@@ -2461,6 +2498,7 @@ private:
     if (hold_to_move_) {
       check_hold_lease();
       check_hold_stop_confirmation();
+      recover_command_link_fault();
     }
     if (controller_start_pending_ && age_seconds(controller_start_requested_steady_) > 20.0) {
       enter_fault("CONTROLLER_START_RESPONSE_TIMEOUT", "启动控制器未按时回应，请检查设备连接");
@@ -3008,6 +3046,7 @@ private:
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_;
   bool calibrated_ = false;
   bool hold_to_move_ = false;
+  bool command_link_recovered_ = false;
   bool hold_physical_jog_direction_ = false;
   bool hold_record_awaiting_stop_ = false;
   bool pose_compensation_enabled_ = false;
@@ -3155,6 +3194,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Int8>::SharedPtr hold_intent_subscription_;
   rclcpp::Subscription<msg::TimedHoldIntent>::SharedPtr timed_hold_subscription_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr hold_feedback_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr command_link_recovery_subscription_;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr velocity_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr velocity_vector_subscription_;
   rclcpp::Subscription<msg::PositionControlDiagnostics>::SharedPtr

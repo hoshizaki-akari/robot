@@ -55,6 +55,104 @@ def test_rpc_transport_identifies_connect_failure_before_sending(monkeypatch):
     assert calls == ["TCP connect"]
 
 
+@pytest.mark.parametrize("phase, recoverable", [("TCP connect", True), ("sending HTTP request", False),
+                                                 ("response headers", False)])
+def test_servo_classifies_only_pre_send_connect_timeout(phase, recoverable):
+    driver = trajectory_driver()
+    driver._command_transport = SimpleNamespace(stage=phase)
+    driver._reset_command_proxy = lambda: None
+
+    def timeout(*_, **__):
+        raise TimeoutError("timed out")
+
+    driver._robot = SimpleNamespace(ServoCart=timeout)
+    with pytest.raises(RuntimeError) as error:
+        Driver._servo_cart(driver, 0, [0.0] * 6)
+    assert isinstance(error.value, driver_module._ServoConnectTimeout) == recoverable
+
+
+@pytest.mark.parametrize("blocker", [None, "unconfirmed_stop", "cabinet_protection", "held", "moving"])
+def test_command_link_recovery_releases_only_confirmed_clean_standstill(monkeypatch, blocker):
+    driver, _ = hold_fixture(monkeypatch)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock.now)
+    driver._recovery_blocked_at = 0.0
+    driver._command_fault_at = 100.0
+    driver._command_handoff_at = 101.0
+    driver._command_still_since = None
+    driver._servo_enabled = False
+    driver._servo_stop_failed = False
+    driver._servo_cleanup_pending = blocker == "unconfirmed_stop"
+    driver._hold_intent_direction = int(blocker == "held")
+    driver._physical_teach_reported = False
+    driver._hardware_fault_latched = True
+    driver._hardware_emergency_latched = True
+    driver._hold_input_armed = True
+    driver._force_reference_custom_active = False
+    emitted = []
+    driver._publish_health = lambda value: emitted.append(value)
+    driver._command_link_recovered_pub = SimpleNamespace(publish=lambda _: emitted.append("recovered"))
+    driver.get_logger = lambda: SimpleNamespace(info=lambda _: None)
+    state = SimpleNamespace(
+        EmergencyStop=0, main_code=0, sub_code=0, safety_stop0_state=0, safety_stop1_state=0,
+        collisionState=0, robot_mode=1, robot_state=1, program_state=1, ft_sensor_active=1,
+        actual_qd=(0.0,) * 6, actual_TCP_Speed=(3.0 if blocker == "moving" else 0.0,) * 6,
+    )
+    for i in range(12):
+        clock.now = 101.1 + i * 0.1
+        driver._recovery_frame = (clock.now - 0.01, state)
+        if blocker == "cabinet_protection" and i == 2:
+            driver._recovery_blocked_at = clock.now
+        Driver._try_command_link_recovery(driver)
+        if i < 10:
+            assert emitted == []
+    assert emitted == ([True, "recovered"] if blocker is None else [])
+    assert driver._hardware_fault_latched == (blocker is not None)
+    assert driver._hold_input_armed == (blocker is not None)
+
+
+def test_connect_fault_stop_and_manual_handoff_start_automatic_recovery(monkeypatch):
+    driver, _ = hold_fixture(monkeypatch)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock.now)
+    state = SimpleNamespace(
+        EmergencyStop=0, main_code=0, sub_code=0, safety_stop0_state=0, safety_stop1_state=0,
+        collisionState=0, robot_mode=1, robot_state=1, program_state=1, ft_sensor_active=1,
+        actual_qd=(0.0,) * 6, actual_TCP_Speed=(0.0,) * 6,
+    )
+    driver._robot = SimpleNamespace()
+    driver._recovery_frame = (99.99, state)
+    driver._recovery_blocked_at = 0.0
+    driver._last_tick = 99.99
+    driver._servo_cleanup_pending = False
+    driver._servo_stop_failed = False
+    driver._force_reference_custom_active = False
+    driver._physical_teach_reported = False
+    driver._stop_native_drag_best_effort = lambda _: 0
+    driver._restore_manual_after_hold_stop = lambda **_: True
+    driver.get_logger = lambda: SimpleNamespace(error=lambda _: None, info=lambda _: None)
+    events = []
+    driver._publish_health = events.append
+    driver._command_link_recovered_pub = SimpleNamespace(publish=lambda _: events.append("recovered"))
+
+    def timeout(*_):
+        raise driver_module._ServoConnectTimeout("timed out before sending")
+
+    driver._send_motion = timeout
+    Driver._tick(driver)
+    assert driver.servo_stops == ["motion fault"]
+    assert driver._hardware_fault_latched
+    assert driver._command_fault_at == 100.0
+    driver._send_motion = lambda *_: None
+    driver._hold_intent_direction = 0
+    for i in range(12):
+        clock.now = 100.1 + i * 0.1
+        driver._recovery_frame = (clock.now - 0.01, state)
+        Driver._tick(driver)
+    assert events == [False, True, "recovered"]
+    assert not driver._hardware_fault_latched and not driver._hold_input_armed
+
+
 def hold_fixture(monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock.now)
