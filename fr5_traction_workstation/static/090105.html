@@ -95,9 +95,14 @@
     .force-adjustment {
       flex: 1; min-height: 0; margin: 0 20px 12px;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 25px;
+      container-type: inline-size;
     }
     .force-number { display: flex; align-items: baseline; justify-content: center; color: #1455d9; }
-    .force-value { font-size: clamp(72px, 10vw, 144px); font-weight: 900; font-variant-numeric: tabular-nums; line-height: .9; }
+    .force-value {
+      font-size: clamp(72px, 14vw, 224px);
+      font-size: clamp(64px, min(24cqw, 29vh), 224px);
+      font-weight: 900; font-variant-numeric: tabular-nums; letter-spacing: .035em; line-height: .9;
+    }
     .force-unit { font-size: clamp(34px, 3.8vw, 62px); font-weight: 900; margin-left: 10px; }
     .force-meter { position: relative; width: 100%; }
     .force-bar {
