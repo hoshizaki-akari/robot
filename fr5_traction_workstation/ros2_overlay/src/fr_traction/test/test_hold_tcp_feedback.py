@@ -1,10 +1,82 @@
 """Verify the hold-mode feedback path using one in-memory SDK packet."""
 
+import ctypes
 import math
+import socket
+import threading
 from types import MethodType, SimpleNamespace
 
 import pytest
 from test_absolute_servo_trajectory import Driver, driver_module
+
+
+class RealtimePacket(ctypes.LittleEndianStructure):
+    _pack_ = 1
+    _fields_ = [("frame_head", ctypes.c_uint16), ("frame_cnt", ctypes.c_uint8),
+                ("data_len", ctypes.c_uint16), ("reading", ctypes.c_uint16),
+                ("check_sum", ctypes.c_uint16)]
+
+
+def realtime_packet(counter, reading):
+    payload = bytes(RealtimePacket(0x5A5A, counter, 2, reading, 0))[:-2]
+    return payload + (sum(payload) & 0xFFFF).to_bytes(2, "little")
+
+
+def test_realtime_decoder_uses_verified_frame_under_fragmentation_and_coalescing():
+    first = realtime_packet(1, 14)
+    corrupt = bytearray(realtime_packet(2, 99))
+    corrupt[5] ^= 1
+    second = realtime_packet(3, 26)
+    buffer = bytearray(b"noise" + first[:1])
+    assert list(driver_module._take_realtime_frames(buffer, RealtimePacket)) == []
+    assert buffer == first[:1]
+    buffer.extend(first[1:] + corrupt + second[:6])
+    packets = list(driver_module._take_realtime_frames(buffer, RealtimePacket))
+    assert [(p.frame_cnt, p.reading) for p in packets] == [(1, 14)]
+    buffer.extend(second[6:] + realtime_packet(4, 39))
+    packets = list(driver_module._take_realtime_frames(buffer, RealtimePacket))
+    assert [(p.frame_cnt, p.reading) for p in packets] == [(3, 26), (4, 39)]
+    assert not buffer
+
+
+@pytest.mark.parametrize("failure", ["eof", "stalled"])
+def test_realtime_receiver_reconnects_on_eof_or_repeated_frame(failure):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4.0)
+        port = listener.getsockname()[1]
+
+        class FakeRPC:
+            ROBOT_REALTIME_PORT = port
+
+            def __init__(self, ip):
+                self.ip_address = ip
+                self.stop_event = threading.Event()
+                self.thread = threading.Thread(target=self.robot_state_routine_thread, daemon=True)
+                self.thread.start()
+
+        restored = threading.Event()
+        module = SimpleNamespace(RPC=FakeRPC, RobotStatePkg=RealtimePacket)
+        logger = SimpleNamespace(warning=lambda _: None, info=lambda _: restored.set())
+        sdk = driver_module._reconnecting_sdk(module, "127.0.0.1", 0.3, logger)
+        try:
+            first, _ = listener.accept()
+            with first:
+                first.settimeout(2)
+                first.sendall(realtime_packet(1, 14))
+                if failure == "stalled":
+                    first.sendall(realtime_packet(1, 99) * 3)
+                    assert first.recv(1) == b""
+            second, _ = listener.accept()
+            with second:
+                second.sendall(realtime_packet(2, 27))
+                assert restored.wait(2)
+                assert sdk.robot_state_pkg.frame_cnt == 2
+                assert sdk.robot_state_pkg.reading == 27
+        finally:
+            sdk.CloseRPC()
+            assert not sdk.thread.is_alive()
 
 
 def feedback_driver():

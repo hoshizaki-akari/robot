@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Single-owner FR5 feedback, native drag and Cartesian-servo bridge."""
 
+import ctypes
 import inspect
 import json
 import math
 import os
 import select
+import socket
 import sys
 import threading
 import time
@@ -36,6 +38,88 @@ def _load_robot_sdk(path):
     from fairino import Robot  # pylint: disable=import-outside-toplevel
 
     return Robot
+
+
+def _take_realtime_frames(buffer, packet_type):
+    """Consume complete 20004 frames, leaving a partial frame for the next recv."""
+    packet_size = ctypes.sizeof(packet_type)
+    while buffer:
+        start = buffer.find(b"\x5a\x5a")
+        if start < 0:
+            buffer[:] = b"\x5a" if buffer[-1] == 0x5A else b""
+            return
+        del buffer[:start]
+        if len(buffer) < 5:
+            return
+        frame_size = int.from_bytes(buffer[3:5], "little") + 7
+        if not packet_size <= frame_size <= 8192:
+            del buffer[0]
+            continue
+        if len(buffer) < frame_size:
+            return
+        checksum = int.from_bytes(buffer[frame_size - 2:frame_size], "little")
+        if (sum(buffer[:frame_size - 2]) & 0xFFFF) != checksum:
+            del buffer[0]
+            continue
+        packet = packet_type.from_buffer_copy(buffer)
+        del buffer[:frame_size]
+        yield packet
+
+
+def _reconnecting_sdk(robot_module, ip, timeout, logger):
+    packet_type = getattr(robot_module, "RobotStatePkg", None)
+    if not isinstance(packet_type, type) or not issubclass(packet_type, ctypes.Structure):
+        logger.warning("FR5 SDK does not expose RobotStatePkg; using its own realtime receiver.")
+        return robot_module.RPC(ip)
+
+    class ReconnectingRPC(robot_module.RPC):
+        def robot_state_routine_thread(self):
+            # The pinned SDK starts this override from its constructor. Keep a
+            # single receiver and close its socket before every reconnect.
+            self.thread = threading.current_thread()
+            retry_delay = 0.25
+            outage = False
+            while not self.stop_event.is_set():
+                try:
+                    with socket.create_connection((self.ip_address, self.ROBOT_REALTIME_PORT), timeout) as stream:
+                        stream.settimeout(min(timeout, 0.25))
+                        buffer = bytearray()
+                        last_frame_at = time.monotonic()
+                        last_counter = None
+                        while not self.stop_event.is_set():
+                            try:
+                                chunk = stream.recv(8192)
+                            except socket.timeout:
+                                chunk = None
+                            if chunk == b"":
+                                raise ConnectionError("peer closed realtime stream")
+                            if chunk:
+                                buffer.extend(chunk)
+                                for packet in _take_realtime_frames(buffer, packet_type):
+                                    if packet.frame_cnt == last_counter:
+                                        continue
+                                    last_counter = packet.frame_cnt
+                                    last_frame_at = time.monotonic()
+                                    self.robot_state_pkg = packet
+                                    retry_delay = 0.25
+                                    if outage:
+                                        logger.info("FR5 20004 reconnected and received a valid realtime frame.")
+                                        outage = False
+                            if time.monotonic() - last_frame_at >= timeout:
+                                raise TimeoutError("no advancing valid realtime frame")
+                except OSError as error:
+                    if not outage and not self.stop_event.is_set():
+                        logger.warning(f"FR5 20004 realtime connection lost: {error}. Reconnecting.")
+                        outage = True
+                    self.stop_event.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 2.0)
+
+        def CloseRPC(self):  # noqa: N802 - vendor SDK method name.
+            self.stop_event.set()
+            if self.thread.is_alive():
+                self.thread.join(timeout=timeout + 0.5)
+
+    return ReconnectingRPC(ip)
 
 
 def _quaternion_from_rpy_degrees(roll, pitch, yaw):
@@ -91,15 +175,21 @@ class _TimeoutTransport(xmlrpc.client.Transport):
         connection.timeout = self._timeout_s
         if connection.sock is not None:
             connection.sock.settimeout(self._timeout_s)
+        if self.stage == "preparing connection":
+            if connection.sock is None:
+                self.stage = "TCP connect"
+                connection.connect()
+            self.stage = "sending HTTP request"
         return connection
 
     def request(self, host, handler, request_body, verbose=False):
         # A disconnect can happen after the controller accepted a command.
         # Leave retry decisions to the driver, especially for motion commands.
-        self.stage = "connect/send"
+        self.stage = "preparing request"
         return self.single_request(host, handler, request_body, verbose)
 
     def send_request(self, host, handler, request_body, verbose):
+        self.stage = "preparing connection"
         connection = super().send_request(host, handler, request_body, verbose)
         self.stage = "response headers"
         return connection
@@ -290,11 +380,13 @@ class Fr5DirectDriver(Node):
 
         robot_module = _load_robot_sdk(str(sdk_path))
         self._robot_ip = str(robot_ip)
-        self._robot = robot_module.RPC(self._robot_ip)
+        self._robot = _reconnecting_sdk(
+            robot_module, self._robot_ip, self._realtime_state_timeout_s, self.get_logger()
+        )
         # The vendor constructor restores an XML-RPC proxy with no timeout.
         # A lost ServoMoveEnd response can then block every ROS service in this
-        # node indefinitely. Replace only the command proxy; the independent
-        # realtime-state socket remains owned by the vendor SDK.
+        # node indefinitely. Replace the command proxy independently of the
+        # reconnecting realtime-state receiver owned by this SDK instance.
         # FT_SetRCS is a startup/configuration RPC and can take longer than a
         # real-time motion command while the FR5 controller initializes. Use a
         # separate generous timeout here, then switch to the short runtime
@@ -636,11 +728,14 @@ class Fr5DirectDriver(Node):
     def _end_servo(self, context, attempts=2):
         """End servo mode with one fresh-connection retry and bounded latency."""
         for attempt in range(attempts):
+            started_at = time.monotonic()
             try:
                 code = self._robot.ServoMoveEnd()
             except Exception as error:  # noqa: BLE001 - vendor transport exceptions vary.
+                stage = getattr(getattr(self, "_command_transport", None), "stage", "unknown")
                 self.get_logger().warning(
-                    f"ServoMoveEnd during {context} failed on attempt {attempt + 1}: {error}"
+                    f"ServoMoveEnd during {context} failed on attempt {attempt + 1}: {error}; "
+                    f"phase={stage}; elapsed={time.monotonic() - started_at:.3f} s"
                 )
                 self._reset_command_proxy()
                 continue
@@ -1219,7 +1314,8 @@ class Fr5DirectDriver(Node):
         try:
             return int(getattr(self._robot, command)(*args)), ""
         except Exception as error:  # noqa: BLE001 - vendor exceptions vary.
-            self.get_logger().error(f"{command} failed: {error}")
+            stage = getattr(getattr(self, "_command_transport", None), "stage", "unknown")
+            self.get_logger().error(f"{command} failed: {error}; phase={stage}")
             self._reset_command_proxy()
             return None, str(error)
 
@@ -1838,9 +1934,8 @@ class Fr5DirectDriver(Node):
             raise RuntimeError("FR5 realtime state packet is not available")
         previous = self._last_realtime_state
         if self._hold_to_move and available:
-            # The pinned SDK can copy from the raw TCP receive buffer when
-            # the verified frame was fragmented, or return the same counter
-            # twice when frames were coalesced. Neither refreshes feedback.
+            # Reject invalid or repeated packets. A stalled counter must not
+            # refresh the independent motion-feedback watchdog.
             available = getattr(state, "frame_head", None) == 0x5A5A and (
                 previous is None or state.frame_cnt != previous.frame_cnt
             )
@@ -2466,7 +2561,10 @@ class Fr5DirectDriver(Node):
             self._end_servo("driver shutdown")
         if self._stop_native_drag_best_effort("driver shutdown") != 0:
             self._disable_after_failed_native_stop("driver shutdown")
-        self._robot.CloseRPC()
+        try:
+            self._robot.CloseRPC()
+        finally:
+            self._command_transport.close()
         return super().destroy_node()
 
 

@@ -41,6 +41,20 @@ def test_rpc_transport_retires_half_closed_connection_before_sending():
         peer.close()
 
 
+def test_rpc_transport_identifies_connect_failure_before_sending(monkeypatch):
+    transport = driver_module._TimeoutTransport(1.5)
+    calls = []
+
+    def timeout(_connection):
+        calls.append(transport.stage)
+        raise TimeoutError("connect timeout")
+
+    monkeypatch.setattr(HTTPConnection, "connect", timeout)
+    with pytest.raises(TimeoutError):
+        transport.request("fr5:20003", "/RPC2", b"<methodCall/>")
+    assert calls == ["TCP connect"]
+
+
 def hold_fixture(monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock.now)

@@ -315,7 +315,9 @@ ROS 查询需要 DDS 发现/通信，可能启动 ROS CLI daemon，但不调用�
 | 物理协议行为核对 | `vendor/fairino-python-sdk/linux/fairino/Robot.py`：`RPC`、`RobotStatePkg`、`ServoCart`、`EndForceDragControl`、`FT_*` |
 | 离线硬件调用路径回归 | `ros2_overlay/src/fr_traction/test/test_native_drag_driver.py` |
 
-vendor 的 `xmlrpc_timeout` 装饰器只是检查类变量 `RPC.is_conect`，**没有真正设置每个调用的 socket timeout**；真正的运行时 1.5s 和配置 10s 超时由项目 `_TimeoutTransport` 提供。SDK初始 `RPC()` 构造在项目替换代理前仍有自己的连接/线程行为。若接收线程因 EOF/建连失败退出，当前代码不保证自动可靠重建实时流；这会进入直驱 stale 故障，而非可无条件自动恢复。不要只根据函数名 `reconnect` 就认定有可用重连策略。
+vendor 的 `xmlrpc_timeout` 装饰器只是检查类变量 `RPC.is_conect`，实际运行时 1.5 秒和配置 10 秒的超时由 `_TimeoutTransport` 提供。命令诊断分别报告 TCP 建连、HTTP 发送、响应头和响应体。已尝试发送的运动请求不自动重发。
+
+2026-12-02 起，同一个 SDK 实例运行工作站的 20004 接收循环。接收器按帧头、长度和校验和取出完整报文，再用固定 SDK 的 `RobotStatePkg` 解码。半包留待后续字节，坏帧和重复帧计数不会延长反馈新鲜度。EOF、建连失败和持续收不到新帧时，先关闭旧连接，再以 0.25–2 秒退避重连。重连只恢复实时反馈。已经锁存的驱动故障和未确认的伺服停止仍按原有流程处理。
 
 `reference/fairino_hardware_src` / include / test 是旧 C++ `ros2_control` 硬件接口与 command_server 的交接参考：导出关节/力接口、硬件激活、可选FT_SetZero、ServoJ接管/释放等。`fr_controllers` 是旧 Cartesian速度→关节命令插件。它们不是当前 Python直驱的运行前置，也不能与当前链路同时真机启动。`fairino5_v6_moveit2_config/launch/real_robot.launch.py` 会启动旧 `fr_force/fr_robot_driver`，并不是现在的 traction入口。
 

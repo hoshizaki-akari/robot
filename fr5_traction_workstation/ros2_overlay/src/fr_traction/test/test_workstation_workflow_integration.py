@@ -7,6 +7,7 @@ The explicit install prefix opts in. Every participant uses localhost-only
 ROS domain 89 by default, or 91 when FR5_TEST_ROS_DOMAIN_ID=91. No SDK is imported.
 """
 
+import csv
 import math
 import os
 import signal
@@ -412,6 +413,7 @@ def test_missing_stop_confirmation_faults_and_operator_can_reconfirm(tmp_path):
         robot.allow_fault = True
         robot.hold_intent = 0
         robot.wait(lambda: robot.status.message == "正在确认伺服停止")
+        assert not (tmp_path / "sessions" / "sessions_multimode.csv").exists()
         robot.hold_intent = -1
         robot.wait(lambda: robot.status.fault_code == "CARTESIAN_STOP_RESPONSE_TIMEOUT")
         robot.pump(0.4)
@@ -419,6 +421,10 @@ def test_missing_stop_confirmation_faults_and_operator_can_reconfirm(tmp_path):
         assert robot.status.hold_direction == 0
         assert robot.commands[-1][1].mode == TractionCommand.DISABLED
         assert len(robot.switch_calls) == 2
+        with (tmp_path / "sessions" / "sessions_multimode.csv").open() as records:
+            [summary] = list(csv.DictReader(records))
+        assert summary["final_state"] == str(TractionStatus.FAULT)
+        assert "伺服停止" in summary["stop_reason"]
 
         robot.switch_stop_delay_s = 0.0
         robot.switch_stop_ok = False
@@ -443,6 +449,31 @@ def test_missing_stop_confirmation_faults_and_operator_can_reconfirm(tmp_path):
         assert robot.status.hold_direction == 0
     finally:
         robot.close()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_hold_record_waits_for_controller_stop_result(held_workstation, accepted):
+    robot = held_workstation
+    robot.force = (8.0, 0.0, 0.0)
+    robot.pump(0.25)
+    robot.hold_intent = 1
+    robot.wait(lambda: robot.commands and robot.commands[-1][1].mode == TractionCommand.HOLD_JOG)
+    robot.switch_stop_delay_s = 0.3
+    robot.switch_stop_ok = accepted
+    robot.allow_fault = not accepted
+    robot.hold_intent = 0
+    robot.wait(lambda: robot.status.message == "正在确认伺服停止")
+    index = robot.directory / "sessions" / "sessions_multimode.csv"
+    assert not index.exists()
+    if accepted:
+        robot.wait(lambda: robot.status.ready)
+    else:
+        robot.wait(lambda: robot.status.fault_code == "CARTESIAN_STOP_FAILED")
+    with index.open() as records:
+        [summary] = list(csv.DictReader(records))
+    final_state = TractionStatus.COMPLETED if accepted else TractionStatus.FAULT
+    assert summary["final_state"] == str(final_state)
+    assert (summary["stop_reason"] == "HOLD_RELEASED") == accepted
 
 
 def test_switch_service_wait_requires_a_fresh_press_when_available(held_workstation):

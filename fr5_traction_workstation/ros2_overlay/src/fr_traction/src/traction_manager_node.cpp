@@ -1267,7 +1267,11 @@ private:
     stop_reason_ = reason;
     transition(TractionState::COMPLETED);
     write_record_sample(now());
-    finalize_session();
+    if (hold_to_move_ && hold_stop_confirmation_required_) {
+      hold_record_awaiting_stop_ = session_active_;
+    } else {
+      finalize_session();
+    }
     direction_locked_ = false;
     search_active_ = false;
     search_requested_ = false;
@@ -1997,6 +2001,7 @@ private:
           try {
             if (future.get()->ok) {
               hold_stop_confirmation_required_ = false;
+              if (hold_record_awaiting_stop_) {finalize_session(TractionState::COMPLETED);}
             } else {
               enter_fault("CARTESIAN_STOP_FAILED", "未能确认伺服停止", !hold_to_move_);
             }
@@ -2533,7 +2538,7 @@ private:
         publish_disabled();
         break;
     }
-    write_record_sample(current_time);
+    if (!hold_record_awaiting_stop_) {write_record_sample(current_time);}
   }
 
   void write_record_sample(const rclcpp::Time & current_time)
@@ -2614,8 +2619,9 @@ private:
     return result;
   }
 
-  void finalize_session()
+  void finalize_session(std::optional<TractionState> final_state = std::nullopt)
   {
+    hold_record_awaiting_stop_ = false;
     if (!session_active_) {return;}
     const auto end_time = now();
     if (record_stream_.is_open()) {
@@ -2636,7 +2642,7 @@ private:
     summary.average_force_n = session_sample_count_ ==
       0 ? 0.0 : session_force_sum_ / session_sample_count_;
     summary.max_force_n = session_force_max_;
-    summary.final_state = static_cast<uint8_t>(state_machine_.state());
+    summary.final_state = static_cast<uint8_t>(final_state.value_or(state_machine_.state()));
     summary.stop_reason = stop_reason_;
     summary.record_path = session_record_path_;
     history_.summaries.push_back(summary);
@@ -2970,6 +2976,7 @@ private:
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_;
   bool calibrated_ = false;
   bool hold_to_move_ = false;
+  bool hold_record_awaiting_stop_ = false;
   bool pose_compensation_enabled_ = false;
   bool pose_compensation_supported_ = false;
   std::chrono::steady_clock::time_point pose_compensation_at_{};
