@@ -4,6 +4,22 @@ set -eo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$PROJECT_DIR/.." && pwd)"
 cd "$PROJECT_DIR"
+# BEGIN FR5 local pedal binding
+# This machine-only file holds one literal evdev symlink, never shell code.
+pedal_device_file="${XDG_CONFIG_HOME:-$HOME/.config}/fr5-traction/pedal-device"
+if [[ ! -v FR5_FOOT_PEDAL_DEVICE && ( -e "$pedal_device_file" || -L "$pedal_device_file" ) ]]; then
+  pedal_lines=()
+  if ! mapfile -t pedal_lines < "$pedal_device_file" ||
+     [[ ${#pedal_lines[@]} != 1 ]] ||
+     [[ ! "${pedal_lines[0]}" =~ ^/dev/input/by-(id|path)/[A-Za-z0-9_.:+%=-]+-event-kbd$ ]]; then
+    echo "踏板配置无效：$pedal_device_file。未启动工作站。" >&2
+    exit 2
+  fi
+  # A missing/disconnected configured pedal must not fall back to another HID.
+  export FR5_FOOT_PEDAL_DEVICE="${pedal_lines[0]}"
+fi
+# END FR5 local pedal binding
+
 source /opt/ros/humble/setup.bash
 ROS_WS="${FR5_ROS_WS:-$PROJECT_DIR/ros2_overlay}"
 if [[ ! -f "$ROS_WS/install/setup.bash" ]]; then
