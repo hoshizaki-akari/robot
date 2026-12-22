@@ -389,14 +389,14 @@ class UiBehaviorTest(unittest.TestCase):
           assert.equal($('decreaseBtn').attributes['aria-disabled'], 'false');
         """)
 
-    def test_digit_inputs_are_only_bound_in_preview(self):
+    def test_legacy_device_mode_ignores_web_digits_and_preview_digits_do_not_repeat(self):
         run_page(self, r"""
           const key = { code: 'Digit1', repeat: false, preventDefault() {} };
           await readyFeedback();
           window.listeners.keydown(key);
           assert.equal(holdCalls().length, 0);
           const acknowledged = presenceCalls().length;
-          feedback({}, { simulation: true });
+          feedback({}, { simulation: true, hold_input_mode: "digits" });
           window.listeners.keydown(key);
           window.listeners.keydown({ ...key, repeat: true });
           assert.equal(holdCalls().length, 1);
@@ -404,6 +404,26 @@ class UiBehaviorTest(unittest.TestCase):
           assert.equal(holdCalls().at(-1).action, 'stop');
           await advance(100);
           assert.equal(presenceCalls().length, acknowledged);
+        """)
+
+    def test_universal_keys_route_through_existing_hold_without_device_or_simulation(self):
+        run_page(self, r"""
+          feedback({}, { hold_input_mode: 'digits' }); await flush();
+          assert.equal($('pedalStatus').textContent, '通用数字键 1 / 2');
+          const k = (key, code, more={}) => ({key, code, preventDefault(){}, ...more});
+          const down = key => window.listeners.keydown(key);
+          const up = key => window.listeners.keyup(key);
+          down(k('End','Numpad1')); down(k('F1','F1'));
+          assert.equal(holdCalls().length,0);
+          const one=k('1','Digit1'), two=k('2','Numpad2');
+          down(one); down({...one,repeat:true}); await flush();
+          assert.equal(JSON.stringify(holdCalls().map(s=>[s.action,s.direction])), JSON.stringify([['start',1]]));
+          down(two); up(two); up(one); await flush();
+          assert.equal(holdCalls().at(-1).action,'stop');
+          down(two); up(k('ArrowDown','Numpad2')); await flush();
+          assert.equal(JSON.stringify(holdCalls().slice(-2).map(s=>[s.action,s.direction])), JSON.stringify([['start',-1],['stop',0]]));
+          down(one); await flush(); window.listeners.blur(); await flush();
+          assert.equal(holdCalls().at(-1).action,'stop');
         """)
 
     def test_calibration_and_recovery_leave_movement_to_new_press(self):

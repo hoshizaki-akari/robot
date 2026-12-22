@@ -54,6 +54,10 @@ SETTINGS_UPDATE_LOCK = threading.Lock()
 HOLD_THRESHOLD_DEFAULTS = {"hold_slack_force_n": 5.0, "hold_direction_lock_force_n": 8.0}
 DEFAULT_SETTINGS = {"traction_force_limit_n": 100.0, "hold_speed_mm_s": 50.0, **HOLD_THRESHOLD_DEFAULTS}
 bridge = RosBridge()
+# The workstation chooses one input path for a key, never both.
+HOLD_INPUT_MODE = os.environ.get("FR5_HOLD_INPUT_MODE", "device")
+if HOLD_INPUT_MODE not in {"device", "digits"}:
+    raise ValueError("FR5_HOLD_INPUT_MODE must be device or digits")
 hold_input = HoldInput(supervised_pedal=True)
 logger = logging.getLogger(__name__)
 
@@ -227,14 +231,15 @@ async def _recover_transient_faults() -> None:
 
 
 async def _poll_hold_input() -> None:
-    pedal = LinuxFootPedal(os.environ.get("FR5_FOOT_PEDAL_DEVICE"))
+    pedal = (LinuxFootPedal(os.environ.get("FR5_FOOT_PEDAL_DEVICE"))
+             if HOLD_INPUT_MODE == "device" else None)
     try:
         while True:
-            pressed = pedal.read()
+            pressed = pedal.read() if pedal is not None else None
             previous_direction = hold_input.direction
             feedback = bridge.hold_feedback()
             direction = hold_input.poll(
-                pressed, feedback, interrupted=pedal.interrupted,
+                pressed, feedback, interrupted=pedal.interrupted if pedal is not None else False,
             )
             bridge.publish_hold(direction, hold_input.stop_reason, resume_direction=hold_input.resume_direction)
             if previous_direction and not direction and hold_input.stop_reason == "HOLD_FEEDBACK_LOST":
@@ -245,7 +250,8 @@ async def _poll_hold_input() -> None:
         try:
             bridge.publish_hold(0)
         finally:
-            pedal.close()
+            if pedal is not None:
+                pedal.close()
 
 
 @asynccontextmanager
@@ -335,7 +341,9 @@ class HoldRequest(BaseModel):
 
 def _workstation_state(*, include_history: bool = True) -> dict:
     snapshot = bridge.snapshot(include_history=include_history)
-    snapshot["pedal_connected"] = hold_input.pedal_connected
+    snapshot["hold_input_mode"] = HOLD_INPUT_MODE
+    if HOLD_INPUT_MODE == "device":
+        snapshot["pedal_connected"] = hold_input.pedal_connected
     return snapshot
 
 

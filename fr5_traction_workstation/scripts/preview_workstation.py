@@ -34,6 +34,8 @@ PREVIEW_TOOLS = """
 </style>
 <aside id="previewTools" aria-label="离线演练">
   <strong>离线模拟 · 无真实机械臂</strong>
+  <span>按住 1 加力，按住 2 减力，松开停止</span>
+  <span>最近按键信号：<b id="digitEvent">等待按键</b></span>
   <button type="button" data-preview-action="load">模拟 12 N 张力</button>
   <button type="button" data-preview-action="reset">重置演练</button>
   <span>模拟位移 <span id="previewTravel">0.0</span> mm</span>
@@ -103,6 +105,7 @@ class Exercise:
         direction = self.latest_direction and not self.need_direction
         return {
             "simulation": True,
+            "hold_input_mode": "digits",
             "connected": True,
             "timestamp_wall": time.time(),
             "simulation_position_mm": self.position_mm,

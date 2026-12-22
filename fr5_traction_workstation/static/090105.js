@@ -18,6 +18,7 @@ let streamEpoch = 1;
 let echoedChallenge = 0;
 let pageInterrupted = false;
 let simulation = false;
+let universalDigits = false;
 let lastStateAt = 0;
 let dataOnline = false;
 let robotWasConnected = false;
@@ -479,6 +480,9 @@ function handleState(state) {
   const previousDirection = holdDirection;
   dataOnline = state.connected === true;
   simulation = state.simulation === true;
+  const digitsEnabled = state.hold_input_mode === 'digits';
+  if (universalDigits && !digitsEnabled) inputHold.reset();
+  universalDigits = digitsEnabled;
   holdEnabled = traction.hold_to_move === true;
   calibrated = traction.calibrated === true;
   controllerReady = traction.ready === true;
@@ -518,8 +522,9 @@ function handleState(state) {
     traction.direction_locked ? '已锁定' : traction.direction_available ? '方向可用' : '待确认';
   $('directionState').classList.toggle('following', dataOnline && tractionState === 3);
   const pedalStatus = $('pedalStatus');
-  pedalStatus.hidden = typeof state.pedal_connected !== 'boolean';
-  pedalStatus.textContent = state.pedal_connected ? '脚踏已连接' : '脚踏未连接';
+  pedalStatus.hidden = !universalDigits && typeof state.pedal_connected !== 'boolean';
+  pedalStatus.textContent = universalDigits ? '通用数字键 1 / 2' :
+    state.pedal_connected ? '脚踏已连接' : '脚踏未连接';
 
   if (dataOnline) {
     let label = '等待牵引';
@@ -596,17 +601,28 @@ for (const name of ['pointerup', 'pointercancel']) {
   window.addEventListener(name, event => inputHold.release('pointer:' + event.pointerId), true);
 }
 window.addEventListener('keydown', event => {
-  if (!simulation) return;
+  if (!universalDigits || event.isComposing) return;
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
     inputHold.stop();
     return;
   }
-  if (event.code !== 'Digit1' && event.code !== 'Digit2') return;
-  if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+  const direction = digitHoldDirection(event);
+  if (!direction || event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
   event.preventDefault();
-  if (!event.repeat) inputHold.press('key:' + event.code, event.code === 'Digit1' ? 1 : -1);
+  if (!event.repeat) inputHold.press('key:' + (event.code || event.key), direction);
+  noteDigitEvent(event, event.repeat ? '系统重复' : '按下');
 }, true);
-window.addEventListener('keyup', event => inputHold.release('key:' + event.code), true);
+window.addEventListener('keyup', event => {
+  inputHold.release('key:' + (event.code || event.key));
+  if (universalDigits && digitHoldDirection(event)) noteDigitEvent(event, '松开');
+}, true);
+
+// Offline observation only: never infer a hardware release from repeat characters.
+function noteDigitEvent(event, edge) {
+  if (!simulation) return;
+  const output = $('digitEvent');
+  if (output) output.textContent = (digitHoldDirection(event) > 0 ? '1' : '2') + ' · ' + edge;
+}
 window.addEventListener('blur', () => {
   pageInterrupted = true;
   stopLocalInput();

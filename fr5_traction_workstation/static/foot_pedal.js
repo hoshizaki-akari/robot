@@ -69,3 +69,11 @@ function createPressHold({ canStart, canContinue, send, makeId, onChange, onFail
 
   return { press, release, stop, sync, reset, direction: () => active?.direction ?? 0 };
 }
+
+// Match what the input actually types; a NumLock-off End/Down is not a digit.
+function digitHoldDirection(event) {
+  if (event.key === '1') return 1;
+  if (event.key === '2') return -1;
+  if (event.key && event.key !== 'Unidentified') return 0;
+  return event.code === 'Digit1' ? 1 : event.code === 'Digit2' ? -1 : 0;
+}

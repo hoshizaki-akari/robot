@@ -14,6 +14,21 @@ import app
 from backend.hold_input import HoldFeedback, HoldInput, LinuxFootPedal
 
 
+class UniversalDigitBackendTest(unittest.IsolatedAsyncioTestCase):
+    async def test_digits_mode_never_reads_native_keyboard_in_parallel(self):
+        from unittest.mock import MagicMock
+        with patch.object(app, "HOLD_INPUT_MODE", "digits"), \
+             patch.object(app, "LinuxFootPedal", side_effect=AssertionError("native reader opened")), \
+             patch.object(app, "bridge", MagicMock()) as bridge, \
+             patch.object(app, "hold_input", MagicMock()) as control, \
+             patch.object(app.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)):
+            bridge.snapshot.return_value = {}
+            self.assertEqual({"hold_input_mode": "digits"}, app._workstation_state())
+            with self.assertRaises(asyncio.CancelledError):
+                await app._poll_hold_input()
+            control.poll.assert_called_once_with(None, bridge.hold_feedback.return_value, interrupted=False)
+
+
 class LinuxFootPedalDiscoveryTest(unittest.TestCase):
     def test_primary_selected_when_one_cm6k_has_two_keyboard_interfaces(self):
         primary = Path("usb-SayoDevice_CM6K_A-event-kbd")
