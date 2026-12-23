@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +18,21 @@ from backend.hold_input import HoldFeedback, HoldInput, LinuxFootPedal
 
 
 class UniversalDigitBackendTest(unittest.IsolatedAsyncioTestCase):
+    def test_fresh_process_defaults_to_digits_and_allows_legacy_override(self):
+        # Importing the app constructs the API without entering its ROS lifespan.
+        root = Path(app.__file__).resolve().parent
+        probe = ("import app; state = app._workstation_state(); "
+                 "print(state['hold_input_mode'], 'pedal_connected' in state)")
+        for setting, expected in ((None, "digits False"), ("device", "device True")):
+            with self.subTest(setting=setting):
+                env = os.environ.copy()
+                env.pop("FR5_HOLD_INPUT_MODE", None)
+                if setting is not None:
+                    env["FR5_HOLD_INPUT_MODE"] = setting
+                run = subprocess.run([sys.executable, "-c", probe], cwd=root, env=env,
+                                     capture_output=True, text=True, check=True, timeout=20)
+                self.assertEqual(expected, run.stdout.strip())
+
     async def test_digits_mode_never_reads_native_keyboard_in_parallel(self):
         from unittest.mock import MagicMock
         with patch.object(app, "HOLD_INPUT_MODE", "digits"), \
@@ -376,9 +394,14 @@ class WorkstationInputApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(accepted, await app.record_operation(request, handler))
 
     async def test_state_without_history_preserves_live_and_pedal_feedback(self):
-        compact = app._workstation_state(include_history=False)
-        full = app._workstation_state()
-        self.assertNotIn("history", compact)
-        self.assertIn("history", full)
-        for key in ("fr5", "traction", "pedal_connected"):
-            self.assertIn(key, compact)
+        for mode in ("digits", "device"):
+            with self.subTest(mode=mode), patch.object(app, "HOLD_INPUT_MODE", mode):
+                compact = app._workstation_state(include_history=False)
+                full = app._workstation_state()
+                self.assertNotIn("history", compact)
+                self.assertIn("history", full)
+                for state in (compact, full):
+                    self.assertEqual(mode, state["hold_input_mode"])
+                    self.assertIn("fr5", state)
+                    self.assertIn("traction", state)
+                    self.assertEqual(mode == "device", "pedal_connected" in state)

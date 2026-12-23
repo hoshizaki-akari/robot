@@ -7,7 +7,7 @@ cd "$PROJECT_DIR"
 # BEGIN FR5 local pedal binding
 # This machine-only file holds one literal evdev symlink, never shell code.
 pedal_device_file="${XDG_CONFIG_HOME:-$HOME/.config}/fr5-traction/pedal-device"
-if [[ ! -v FR5_FOOT_PEDAL_DEVICE && ( -e "$pedal_device_file" || -L "$pedal_device_file" ) ]]; then
+if [[ ${FR5_HOLD_INPUT_MODE-digits} == device && ! -v FR5_FOOT_PEDAL_DEVICE && ( -e "$pedal_device_file" || -L "$pedal_device_file" ) ]]; then
   pedal_lines=()
   if ! mapfile -t pedal_lines < "$pedal_device_file" ||
      [[ ${#pedal_lines[@]} != 1 ]] ||

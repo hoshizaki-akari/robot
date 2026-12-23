@@ -55,7 +55,7 @@ HOLD_THRESHOLD_DEFAULTS = {"hold_slack_force_n": 5.0, "hold_direction_lock_force
 DEFAULT_SETTINGS = {"traction_force_limit_n": 100.0, "hold_speed_mm_s": 50.0, **HOLD_THRESHOLD_DEFAULTS}
 bridge = RosBridge()
 # The workstation chooses one input path for a key, never both.
-HOLD_INPUT_MODE = os.environ.get("FR5_HOLD_INPUT_MODE", "device")
+HOLD_INPUT_MODE = os.environ.get("FR5_HOLD_INPUT_MODE", "digits")
 if HOLD_INPUT_MODE not in {"device", "digits"}:
     raise ValueError("FR5_HOLD_INPUT_MODE must be device or digits")
 hold_input = HoldInput(supervised_pedal=True)
