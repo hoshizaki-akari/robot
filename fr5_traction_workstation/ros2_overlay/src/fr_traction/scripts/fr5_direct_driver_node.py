@@ -1623,7 +1623,8 @@ class Fr5DirectDriver(Node):
             bad_at = now_ns
         self._shutdown_force_check = (now_ns, bad_at)
 
-    def _workstation_power_transition(self, response, target, confirmed_at_ns=None):
+    def _workstation_power_transition(self, response, target, confirmed_at_ns=None,
+                                      require_already_disabled=False):
         response.success = False
         if target == 0:
             error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, False)
@@ -1640,6 +1641,12 @@ class Fr5DirectDriver(Node):
             response.message = "POWER_NOT_SAFE: " + error
             return response
         initial = int(frame[1].rbtEnableState)
+        if target == 0 and require_already_disabled and initial != 0:
+            response.message = (
+                "POWER_NOT_SAFE: 当前位姿无可靠无载力验证，且机械臂仍上使能；"
+                "未执行下使能，请现场按正常安全流程处理"
+            )
+            return response
         unloaded = initial != target
         if target == 0:
             error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, unloaded)
@@ -1717,7 +1724,8 @@ class Fr5DirectDriver(Node):
             response.message = "POWER_NOT_SAFE: 未收到操作者实体无载确认"
             return response
         return Fr5DirectDriver._workstation_power_transition(
-            self, response, 0, confirmed_at_ns=request.confirmed_at_monotonic_ns
+            self, response, 0, confirmed_at_ns=request.confirmed_at_monotonic_ns,
+            require_already_disabled=request.require_already_disabled,
         )
 
     def _on_hardware_emergency_stop(self, _request, response):

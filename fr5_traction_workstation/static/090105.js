@@ -104,7 +104,7 @@ function simpleReason(value) {
 
 
 function simpleErrorMessage(error) {
-  const text = String(error?.message || '');
+  const text = String(error?.message || '').replace(/^POWER_NOT_SAFE: */, '');
   return /[一-鿿]/.test(text) ? text : '操作失败，请检查设备';
 }
 
@@ -309,7 +309,8 @@ async function sendPresence(visible) {
     presenceVisible = visible;
     if (challenge !== echoedChallenge && stateSocket?.readyState === 1) {
       stateSocket.send(JSON.stringify({
-        visible: visible ? true : undefined, watch_pedal: true, epoch: streamEpoch, challenge
+        visible: visible ? true : undefined, watch_pedal: true, epoch: streamEpoch, challenge,
+        held: visible ? inputHold.renewal?.() : undefined
       }));
       echoedChallenge = challenge;
     }

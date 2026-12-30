@@ -2,14 +2,13 @@
 import asyncio
 import copy
 import importlib.util
+import json
 import threading
 import time
-from types import SimpleNamespace as NS
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest.mock import patch
-
-import json
 
 import app
 
@@ -76,6 +75,8 @@ class Bridge:
         self.stop_updates = False
         self.stop_wait = None
         self.confirmed_at_ns = None
+        self.cabinet_enabled = True
+        self.disabled_only = False
 
     def expect_hold_speed(self, _speed):
         pass
@@ -88,6 +89,9 @@ class Bridge:
 
     def stop(self):
         self.calls.append("fake_stop")
+
+    def heartbeat(self):
+        self.calls.append("heartbeat")
 
     def snapshot(self, **kwargs):
         return copy.deepcopy(self.frame)
@@ -103,6 +107,9 @@ class Bridge:
         if name == "workstation_power_off":
             self.confirmed_at_ns = kwargs["confirmed_at_ns"]
             assert 0 <= time.monotonic_ns() - self.confirmed_at_ns <= 12_000_000_000
+            self.disabled_only = kwargs["require_already_disabled"]
+            if self.disabled_only and self.cabinet_enabled:
+                raise app.RosBridgeError("POWER_NOT_SAFE: cabinet still enabled, no command")
         if name == "stop" and self.stop_updates:
             self.frame = stopped()
         if name == "workstation_power_off" and self.off_wait:
@@ -205,15 +212,36 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("workstation_power_off", self.bridge.calls)
         self.assertFalse(self.terminate.is_set())
 
-    async def test_stale_or_unsupported_feedback_is_not_a_zero_load(self):
-        for invalid in ({"pose_compensation_supported": False}, {"data_age_ms": 900},
+    async def test_stale_feedback_cannot_close(self):
+        self.bridge.frame["traction"]["data_age_ms"] = 900
+        self.bridge.stop_updates = True
+        self.assertEqual((await self.close()).status_code, 409)
+        self.assertNotIn("workstation_power_off", self.bridge.calls)
+        self.assertFalse(self.terminate.is_set())
+
+    async def test_unsupported_feedback_only_requests_no_op_if_disabled(self):
+        for invalid in ({"pose_compensation_supported": False},
                         {"force_vector_n": [0., float("nan"), 0.]}):
             self.bridge.frame = stopped()
             self.bridge.frame["traction"].update(invalid)
             self.bridge.stop_updates = True
             self.assertEqual((await self.close()).status_code, 409)
-            self.assertNotIn("workstation_power_off", self.bridge.calls)
+            self.assertTrue(self.bridge.disabled_only)
         self.assertFalse(self.terminate.is_set())
+
+    async def test_already_disabled_can_exit_without_pose_coverage(self):
+        self.bridge.cabinet_enabled = False
+        self.bridge.frame["traction"]["pose_compensation_supported"] = False
+        self.assertEqual((await self.close()).status_code, 200)
+        self.assertTrue(self.bridge.disabled_only)
+        self.assertTrue(self.terminate.wait(0.2))
+
+    async def test_default_heartbeat_has_no_snapshot_copy(self):
+        with patch.object(self.bridge, "snapshot", side_effect=AssertionError("unexpected snapshot")):
+            response = await self.client.post("/api/traction/heartbeat")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"success": True})
+        self.assertEqual(self.bridge.calls, ["heartbeat"])
 
     async def test_close_order_and_idempotency(self):
         self.assertEqual((await self.close()).status_code, 200)
@@ -305,6 +333,7 @@ class TestBoundedBridgeRequest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].confirmed_at_monotonic_ns, confirmed_at)
         self.assertIs(calls[0].operator_confirmed_unloaded, True)
+        self.assertIs(calls[0].require_already_disabled, False)
         with self.assertRaises(RosBridgeError):
             bridge.call("workstation_power_off", confirmed_at_ns=confirmed_at - 13_000_000_000)
         self.assertEqual(len(calls), 1)

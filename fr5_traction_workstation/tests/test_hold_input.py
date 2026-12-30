@@ -125,6 +125,21 @@ class HoldInputTest(unittest.TestCase):
         self.assertFalse(self.web("keepalive"))
         self.assertTrue(self.web("start", press_id="fresh"))
 
+    def test_web_expiry_logs_last_rejected_challenge_without_extending_lease(self):
+        self.input.issue_press_challenge("page", 5, self.now)
+        self.assertTrue(self.input.web("start", 1, "press", "page", int(self.now * 1000),
+                                       self.healthy, stream_challenge=5))
+        self.now += 0.20
+        self.presence(2)
+        self.assertFalse(self.input.web("keepalive", 1, "press", "page", int(self.now * 1000),
+                                       self.healthy, stream_challenge=999))
+        self.now += 0.11
+        with self.assertLogs("backend.hold_input", level="WARNING") as logs:
+            self.assertEqual(0, self.input.poll(None, self.healthy))
+        self.assertIn("unknown_or_stale_challenge", logs.output[0])
+        self.assertIn("HOLD_INPUT_TIMEOUT", logs.output[0])
+        self.assertIn("accepted_gap_ms=310", logs.output[0])
+
     def test_page_and_pedal_overlap_stop_instead_of_reversing(self):
         self.input.poll((False, False), self.healthy)
         self.assertTrue(self.web("start"))
@@ -373,6 +388,18 @@ class WorkstationInputApiTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(arbiter.web("start", 1, "press", "page", 0,
                                            HoldFeedback(healthy=True, ready=True),
                                            stream_challenge=grant["challenge"]))
+                original = arbiter.web_until
+                with (patch.object(app.bridge, "hold_feedback", return_value=HoldFeedback(healthy=True)),
+                      patch.object(app, "_power_motion_allowed", return_value=True)):
+                    for press in ("wrong", "press"):
+                        control = (await asyncio.wait_for(sent.get(), 1))["input_control"]
+                        await received.put({"visible": True, "epoch": 1,
+                                            "challenge": control["challenge"],
+                                            "held": {"press_id": press, "direction": 1}})
+                        await asyncio.sleep(0.015)
+                        if press == "wrong":
+                            self.assertEqual(original, arbiter.web_until)
+                    self.assertGreater(arbiter.web_until, original)
             finally:
                 await received.put(None)
                 await asyncio.wait_for(task, 1)

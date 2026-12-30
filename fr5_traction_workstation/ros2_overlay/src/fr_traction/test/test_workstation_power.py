@@ -46,12 +46,13 @@ class Fake:
             self.state.rbtEnableState = target
         return self.code, "fake"
 
-    def run(self, target, confirmed_at_ns=None):
+    def run(self, target, confirmed_at_ns=None, require_already_disabled=False):
         if confirmed_at_ns is None:
             confirmed_at_ns = int(self.now*1e9)
         with patch.object(m, "time", NS(monotonic=lambda: self.now,
                                         monotonic_ns=lambda: int(self.now*1e9), sleep=self.sleep)):
-            return D._workstation_power_transition(self, NS(), target, confirmed_at_ns)
+            return D._workstation_power_transition(self, NS(), target, confirmed_at_ns,
+                                                       require_already_disabled)
 
 
 @pytest.mark.parametrize("initial,target,calls", [(0,1,[("RobotEnable",1)]), (1,1,[]),
@@ -150,3 +151,25 @@ def test_service_without_operator_confirmation_refuses():
     f = Fake()
     response = D._on_workstation_power_off(f, NS(operator_confirmed_unloaded=False), NS())
     assert not response.success and not f.calls
+
+
+
+def test_disabled_only_without_force_support_never_sends_enable_rpc():
+    for enabled in (0, 1):
+        f = Fake(enabled)
+        f._pose_wrench_model = None
+        f._shutdown_force_check = (0, 0)
+        response = f.run(0, require_already_disabled=True)
+        assert response.success == (enabled == 0)
+        assert not f.calls
+
+
+def test_disabled_only_checks_no_state_change_before_exit():
+    f = Fake(0)
+    def drag_query():
+        f.state.rbtEnableState = 1
+        f.sleep(0.01)
+        return False
+    f._native_drag_state = drag_query
+    assert not f.run(0, require_already_disabled=True).success
+    assert not f.calls

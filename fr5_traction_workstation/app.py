@@ -87,28 +87,33 @@ def _power_manager_stopped(snapshot: dict) -> bool:
     )
 
 
-def _shutdown_load_error(snapshot: dict) -> str | None:
-    # This is a contradiction check, not a substitute for the operator's
-    # physical confirmation. The driver independently checks raw feedback.
+def _shutdown_load_error(snapshot: dict) -> tuple[str | None, bool]:
+    """Return a specific problem and whether a confirmed no-op exit is possible."""
     traction, fr5 = snapshot.get("traction", {}), snapshot.get("fr5", {})
-    if (snapshot.get("simulation") or snapshot.get("connected") is not True
-            or not all(part.get("connected") is True
-                       and type(part.get("data_age_ms")) is int
-                       and 0 <= part["data_age_ms"] <= 250 for part in (fr5, traction))
-            or traction.get("state") in (9, 10) or traction.get("fault_code")
-            or traction.get("pose_compensation_enabled") is not True
-            or traction.get("pose_compensation_supported") is not True):
-        return "力或运动反馈不可用，关闭确认已失效"
+    if snapshot.get("simulation") or snapshot.get("connected") is not True:
+        return "机械臂或牵引状态未连接，本次关闭取消", False
+    for label, part in (("关节", fr5), ("牵引", traction)):
+        age = part.get("data_age_ms")
+        if part.get("connected") is not True or type(age) is not int or not 0 <= age <= 250:
+            return f"{label}反馈不可用或过期({age}ms)，本次关闭取消", False
+    if traction.get("state") in (9, 10) or traction.get("fault_code"):
+        return f"设备故障／急停({traction.get('fault_code') or traction.get('state')})，本次关闭取消", False
+    # Unsupported compensation is not zero load; it can never authorize a
+    # state-changing RobotEnable(0). A separate disabled-only service path
+    # permits exiting software when the cabinet is already proven disabled.
+    if traction.get("pose_compensation_enabled") is not True:
+        return "无有效松绳位姿补偿，只可在机械臂已下使能时关闭软件", True
+    if traction.get("pose_compensation_supported") is not True:
+        return "当前位置姿态超出标定覆盖或补偿数据过期，只可在机械臂已下使能时关闭软件", True
     force = traction.get("force_vector_n")
     actual = traction.get("actual_force_n")
     if (not isinstance(force, (list, tuple)) or len(force) != 3
             or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in force)
             or not isinstance(actual, (int, float)) or not math.isfinite(actual)):
-        return "无法确认有效的无载力反馈，关闭确认已失效"
+        return "无法确认有效的无载力反馈，只可在机械臂已下使能时关闭软件", True
     if math.hypot(*force) > 1.0 or abs(actual) > 1.0:
-        return "检测到剩余载荷，已停止牵引；本次关闭取消，请解除负载"
-    return None
-
+        return "检测到剩余载荷，已停止牵引；本次关闭取消，请解除负载", False
+    return None, False
 
 async def _startup_workstation_power() -> None:
     # One evaluation after initial confirmed readiness; no retry after a
@@ -551,7 +556,20 @@ async def shutdown_program(request: ShutdownRequest) -> dict:
         raise HTTPException(409, "使能操作处理中，请稍候")
     previous = _power_state
     confirmed_at_ns = time.monotonic_ns()
-    load_error = _shutdown_load_error(bridge.snapshot(include_history=False))
+    load_error = disabled_only_reason = None
+
+    def observe_load(snapshot):
+        nonlocal load_error, disabled_only_reason
+        problem, disabled_only = _shutdown_load_error(snapshot)
+        if problem:
+            if disabled_only and disabled_only_reason is None:
+                disabled_only_reason = problem
+                logger.warning("SHUTDOWN_DISABLED_ONLY: %s", problem)
+            elif not disabled_only and load_error is None:
+                load_error = problem
+                logger.warning("SHUTDOWN_REFUSED: %s", problem)
+
+    observe_load(bridge.snapshot(include_history=False))
     _set_power_state("closing", "正在停止牵引并确认停稳，请保持绳带无载")
     hold_input.stop()
     bridge.publish_hold(0)
@@ -562,13 +580,13 @@ async def shutdown_program(request: ShutdownRequest) -> dict:
     try:
         stop_task = asyncio.create_task(asyncio.to_thread(bridge.call, "stop"))
         while not stop_task.done():
-            load_error = load_error or _shutdown_load_error(bridge.snapshot(include_history=False))
+            observe_load(bridge.snapshot(include_history=False))
             await asyncio.sleep(0.05)
         await stop_task
         deadline = time.monotonic() + 5.0
         while True:
             snapshot = bridge.snapshot(include_history=False)
-            load_error = load_error or _shutdown_load_error(snapshot)
+            observe_load(snapshot)
             if _power_manager_stopped(snapshot):
                 break
             if time.monotonic() > deadline:
@@ -583,11 +601,13 @@ async def shutdown_program(request: ShutdownRequest) -> dict:
         raise HTTPException(409, str(error)) from error
     try:
         result = await asyncio.to_thread(
-            bridge.call, "workstation_power_off", confirmed_at_ns=confirmed_at_ns
+            bridge.call, "workstation_power_off", confirmed_at_ns=confirmed_at_ns,
+            require_already_disabled=disabled_only_reason is not None,
         )
     except RosBridgeError as error:
         detail = str(error)
         if detail.startswith("POWER_NOT_SAFE:"):
+            logger.warning("SHUTDOWN_REFUSED: %s", detail)
             _set_power_state(previous, detail)
         else:
             # Lost reply may mean the command executed; keep input locked.
@@ -733,9 +753,12 @@ def reset_fault() -> dict:
 
 
 @app.post("/api/traction/heartbeat")
-def heartbeat() -> dict:
+def heartbeat(snapshot: bool = False) -> dict:
     bridge.heartbeat()
-    return {"success": True, "snapshot": bridge.snapshot()}
+    # The page discards the response and receives live state via WebSocket.
+    # Never deep-copy historical session records on this periodic liveness call.
+    return ({"success": True, "snapshot": bridge.snapshot(include_history=False)}
+            if snapshot else {"success": True})
 
 
 @app.get("/api/traction/export/latest")
@@ -903,6 +926,21 @@ async def websocket_state(websocket: WebSocket) -> None:
                 if timestamp is not None:
                     if message.get("visible") is True and hold_input.stream_presence(page_id, timestamp):
                         epoch = message["epoch"]
+                        # Explicit same-press renewal only. A presence echo alone
+                        # must never keep motion alive or start a new press.
+                        held = message.get("held")
+                        if (isinstance(held, dict) and _power_motion_allowed()
+                                and type(held.get("direction")) is int
+                                and held["direction"] in (-1, 1)
+                                and isinstance(held.get("press_id"), str)
+                                and hold_input.owns_web_press(
+                                    page_id, held["press_id"], held["direction"])):
+                            hold_input.web(
+                                "keepalive", held["direction"], held["press_id"], page_id,
+                                0, bridge.hold_feedback(), stream_challenge=message["challenge"],
+                            )
+                            if hold_input.direction == 0:
+                                bridge.publish_hold(0, hold_input.stop_reason)
                     if message.get("watch_pedal") is True:
                         hold_input.watch_pedal(page_id, timestamp)
     except WebSocketDisconnect:

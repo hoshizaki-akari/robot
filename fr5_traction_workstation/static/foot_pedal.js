@@ -67,7 +67,12 @@ function createPressHold({ canStart, canContinue, send, makeId, onChange, onFail
     down.clear();
   }
 
-  return { press, release, stop, sync, reset, direction: () => active?.direction ?? 0 };
+  function renewal() {
+    return active && canContinue(active.direction)
+      ? { press_id: active.id, direction: active.direction } : undefined;
+  }
+
+  return { press, release, stop, sync, reset, renewal, direction: () => active?.direction ?? 0 };
 }
 
 // Match what the input actually types; a NumLock-off End/Down is not a digit.

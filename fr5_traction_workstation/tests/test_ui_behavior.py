@@ -477,6 +477,9 @@ class UiBehaviorTest(unittest.TestCase):
           assert.equal(presenceCalls().length, 0);
           $('increaseBtn').listeners.pointerdown(pointer(1));
           assert.equal(holdCalls().at(-1).stream_challenge, 12);
+          feedback({}, { input_control: { challenge: 13, epoch: 1 } });
+          assert.equal(socketLog.at(-1).held.press_id, holdCalls().at(-1).press_id);
+          assert.equal(socketLog.at(-1).held.direction, 1);
           window.listeners.blur();
           assert.equal(socketLog.at(-1).visible, false);
           assert.equal(holdCalls().at(-1).action, 'stop');

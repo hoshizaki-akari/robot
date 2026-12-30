@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import logging
 import os
 import re
 import stat
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
 INPUT_LEASE_S = 0.30
 MAX_PACKET_AGE_MS = 300
 PEDAL_RECOVERY_WINDOW_S = 1.25
@@ -168,6 +170,9 @@ class HoldInput:
         self.retired: OrderedDict[str, None] = OrderedDict()
         self.web_press: str | None = None
         self.web_until = 0.0
+        self._web_last_accepted_at = 0.0
+        self._web_last_received_at = 0.0
+        self._web_last_rejection = "none"
         self.owner: str | None = None
         self.owner_stop_sequence = 0
         self.direction = 0
@@ -219,6 +224,13 @@ class HoldInput:
         if not feedback.healthy and self.pedal_recovery is None:
             self.stop("HOLD_FEEDBACK_LOST")
         elif self.owner == "web" and now >= self.web_until:
+            logger.warning(
+                "HOLD_INPUT_TIMEOUT accepted_gap_ms=%.0f received_gap_ms=%.0f "
+                "lease_overdue_ms=%.0f last_rejection=%s",
+                1000 * (now - self._web_last_accepted_at),
+                1000 * (now - self._web_last_received_at),
+                1000 * (now - self.web_until), self._web_last_rejection,
+            )
             self.stop("HOLD_INPUT_TIMEOUT")
         elif self.owner is not None and feedback.stop_sequence != self.owner_stop_sequence:
             self.stop("HOLD_SESSION_ENDED")
@@ -302,15 +314,28 @@ class HoldInput:
             if self.owner == "web" and self.web_press == press_id:
                 self.stop()
             return True
+        tracked = self.owner == "web" and self.web_press == press_id
+        if tracked:
+            self._web_last_received_at = self._now()
         self._expire(feedback)
         deadline = (self._deadline(timestamp_ms) if stream_challenge is None
                     else self.press_challenges.get(stream_challenge))
         if self.page != page_id or deadline is None or deadline <= self._now() or press_id in self.retired:
+            if tracked and self.owner == "web":
+                self._web_last_rejection = (
+                    "page_changed" if self.page != page_id else
+                    "unknown_or_stale_challenge" if deadline is None else
+                    "expired_challenge" if deadline <= self._now() else "retired_press"
+                )
             return False
         if action == "keepalive":
             if self.owner != "web" or self.web_press != press_id or self.direction != direction:
+                if tracked and self.owner == "web":
+                    self._web_last_rejection = "press_or_direction_mismatch"
                 return False
             self.web_until = max(self.web_until, deadline)
+            self._web_last_accepted_at = self._now()
+            self._web_last_rejection = "none"
             return True
         if self.owner == "web" and direction == self.direction:
             if self.web_press == press_id:
@@ -328,6 +353,8 @@ class HoldInput:
         self.owner, self.direction, self.web_press = "web", direction, press_id
         self.owner_stop_sequence = feedback.stop_sequence
         self.web_until = deadline
+        self._web_last_accepted_at = self._web_last_received_at = self._now()
+        self._web_last_rejection = "none"
         return True
 
     def _recover_pedal(self, feedback: HoldFeedback, same_press: bool) -> bool:

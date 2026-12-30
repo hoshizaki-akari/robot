@@ -2,6 +2,8 @@
 # Driver refuses a request older than 12 s, including after its final checks.
 uint64 confirmed_at_monotonic_ns
 bool operator_confirmed_unloaded
+# No-op exit only: absolutely no RobotEnable RPC if currently enabled.
+bool require_already_disabled
 ---
 bool success
 string message
