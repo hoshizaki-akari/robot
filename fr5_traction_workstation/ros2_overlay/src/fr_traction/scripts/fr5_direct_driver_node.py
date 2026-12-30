@@ -511,6 +511,8 @@ class Fr5DirectDriver(Node):
         self.create_service(
             Trigger, "/traction/auto_recovery_check", self._on_auto_recovery_check
         )
+        self.create_service(Trigger, "/traction/workstation_power_on", self._on_workstation_power_on)
+        self.create_service(Trigger, "/traction/workstation_power_off", self._on_workstation_power_off)
         self.create_service(
             Trigger,
             "/traction/hardware_emergency_stop",
@@ -619,6 +621,7 @@ class Fr5DirectDriver(Node):
         self._healthy = True
         self._hardware_fault_latched = False
         self._hardware_emergency_latched = False
+        self._workstation_power_off_latched = False
         self._last_tick = time.monotonic()
         self._feedback_stop_event = threading.Event()
         self._feedback_fault_stop_requested = threading.Event()
@@ -718,7 +721,8 @@ class Fr5DirectDriver(Node):
 
     def _hold_feedback_ready(self, now):
         return (
-            not self._hold_feedback_interrupted and not self._hardware_fault_latched
+            not getattr(self, "_workstation_power_off_latched", False)
+            and not self._hold_feedback_interrupted and not self._hardware_fault_latched
             and not self._hardware_emergency_latched and self._hold_feedback(now) is not None
         )
 
@@ -906,6 +910,9 @@ class Fr5DirectDriver(Node):
 
     def _on_switch(self, request, response):
         activate, deactivate = self._switch_lists(request)
+        if "cartesian_velocity_controller" in activate and getattr(self, "_workstation_power_off_latched", False):
+            response.ok = False
+            return response
         hold = getattr(self, "_hold_to_move", False)
         if hold and "cartesian_velocity_controller" in activate and not self._hold_feedback_ready(
             time.monotonic()
@@ -1518,6 +1525,8 @@ class Fr5DirectDriver(Node):
 
     def _ensure_enabled_for_motion(self, mode):
         """Enable only for a requested motion, never for passive manual recovery."""
+        if getattr(self, "_workstation_power_off_latched", False):
+            return "工作站关闭操作已锁定，禁止重新使能"
         if time.monotonic() - self._last_realtime_state_at > self._realtime_state_timeout_s:
             return "FR5 realtime feedback is stale."
         mode_error = self._select_motion_mode(mode)
@@ -1537,6 +1546,130 @@ class Fr5DirectDriver(Node):
                     break
                 time.sleep(0.05)
         return self._robot_motion_readiness_error(expected_mode=mode)
+
+    def _workstation_power_frame_error(self, frame, unloaded):
+        if frame is None or not 0 <= time.monotonic() - frame[0] <= 0.25:
+            return "实时反馈缺失或过期"
+        _, state = frame
+        if (getattr(state, "frame_head", None) != 0x5A5A
+                or not Fr5DirectDriver._recovery_protection_clear(state)
+                or getattr(state, "ft_sensor_active", None) != 1
+                or getattr(state, "rbtEnableState", None) not in (0, 1)
+                or getattr(state, "robot_mode", None) != 1
+                or getattr(state, "robot_state", None) != 1
+                or getattr(state, "program_state", None) != 1):
+            return "控制柜保护、力传感器或手动静止状态未确认"
+        if (not getattr(self, "_healthy", False)
+                or any(getattr(self, n, False) for n in (
+                    "_hardware_fault_latched", "_hardware_emergency_latched",
+                    "_servo_enabled", "_servo_cleanup_pending", "_servo_stop_failed",
+                    "_native_drag_active", "_force_reference_custom_active",
+                    "_return_active", "_auto_tension_active", "_physical_teach_reported",
+                    "_teach_drag_seen", "_motion_recovery_active", "_fault_manual_handoff_pending",
+                ))
+                or getattr(self, "_manual_retry_at", None) is not None
+                or getattr(self, "_hold_intent_direction", None) != 0):
+            return "仍有运动、示教或未确认的停止/故障状态"
+        joints, tcp = getattr(state, "actual_qd", ()), getattr(state, "actual_TCP_Speed", ())
+        if (len(joints) != 6 or len(tcp) != 6
+                or not all(math.isfinite(v) for v in (*joints, *tcp))
+                or math.hypot(*map(math.radians, joints)) > 0.02
+                or math.hypot(*tcp[:3]) > 2.0
+                or math.hypot(*map(math.radians, tcp[3:])) > 0.02):
+            return "关节或末端未停稳"
+        if unloaded:
+            # Use the calibrated pose model and fresh packet, not a tared UI value.
+            model = getattr(self, "_pose_wrench_model", None)
+            pose, wrench = getattr(state, "tl_cur_pos", ()), getattr(state, "ft_sensor_data", ())
+            if (model is None or len(pose) != 6 or len(wrench) < 3
+                    or not all(math.isfinite(v) for v in (*pose, *wrench[:3]))):
+                return "无载力反馈或位姿补偿不可用"
+            try:
+                zero, supported = model.estimate(tuple(v / 1000 for v in pose[:3]),
+                                                 _quaternion_from_rpy_degrees(*pose[3:]))
+                residual = [v-z for v,z in zip(wrench[:3], zero)]
+            except Exception:
+                return "位姿补偿不可用"
+            if not supported or len(residual) != 3 or not all(math.isfinite(v) for v in residual):
+                return "当前姿态无可靠的无载补偿"
+            if math.hypot(*residual) > 1.0:
+                return "检测到剩余载荷，请先人工解除牵引负载"
+        return None
+
+    def _workstation_power_transition(self, response, target):
+        response.success = False
+        if not getattr(self, "_hold_to_move", False) or (
+                target == 1 and getattr(self, "_workstation_power_off_latched", False)):
+            response.message = "POWER_NOT_SAFE: 非正式控制栈或关闭使能操作已锁定"
+            return response
+        frame = self._recovery_frame
+        error = Fr5DirectDriver._workstation_power_frame_error(self, frame, False)
+        if error:
+            response.message = "POWER_NOT_SAFE: " + error
+            return response
+        initial = int(frame[1].rbtEnableState)
+        unloaded = initial != target
+        # Independent feedback thread supplies fresh frames while this service
+        # holds the single SDK command executor. No new motion starts here.
+        began = time.monotonic()
+        first_at = None
+        while time.monotonic()-began < 1.5:
+            frame = self._recovery_frame
+            error = Fr5DirectDriver._workstation_power_frame_error(self, frame, unloaded)
+            if error or int(frame[1].rbtEnableState) != initial:
+                response.message = "POWER_NOT_SAFE: " + (error or "使能状态发生变化")
+                return response
+            first_at = frame[0] if first_at is None else first_at
+            if frame[0]-first_at >= 0.30:
+                break
+            time.sleep(0.02)
+        else:
+            response.message = "POWER_NOT_SAFE: 未获得连续停稳反馈"
+            return response
+        try:
+            native_clear = not self._native_drag_state() and int(self._last_native_drag_status[2]) == 0
+        except Exception:
+            native_clear = False
+        frame = self._recovery_frame
+        error = Fr5DirectDriver._workstation_power_frame_error(self, frame, unloaded)
+        if not native_clear or error or int(frame[1].rbtEnableState) != initial:
+            response.message = "POWER_NOT_SAFE: " + (error or "原生拖拽或使能状态未确认")
+            return response
+        if target == 0:
+            # Prevent a delayed activation from undoing a close operation.
+            self._workstation_power_off_latched = True
+            self._hold_input_armed = False
+        if initial == target:
+            response.success = True
+            response.message = "机械臂已上使能，保持" if target else "机械臂已下使能"
+            return response
+        code, detail = self._run_hardware_command("RobotEnable", target)
+        after = time.monotonic()
+        if code != 0:
+            self._workstation_power_off_latched = True
+            response.message = f"POWER_COMMAND_UNCONFIRMED: 使能请求未确认 ({code if code is not None else detail})"
+            return response
+        while time.monotonic()-after < 1.5:
+            frame = self._recovery_frame
+            error = Fr5DirectDriver._workstation_power_frame_error(self, frame, unloaded)
+            if error:
+                self._workstation_power_off_latched = True
+                response.message = "POWER_COMMAND_UNCONFIRMED: " + error
+                return response
+            if frame[0] > after and int(frame[1].rbtEnableState) == target:
+                response.success = True
+                response.message = "机械臂已上使能" if target else "机械臂已下使能"
+                return response
+            time.sleep(0.02)
+        self._workstation_power_off_latched = True
+        response.message = "POWER_COMMAND_UNCONFIRMED: 控制柜新反馈未确认目标使能状态"
+        return response
+
+    def _on_workstation_power_on(self, _request, response):
+        return Fr5DirectDriver._workstation_power_transition(self, response, 1)
+
+    def _on_workstation_power_off(self, _request, response):
+        return Fr5DirectDriver._workstation_power_transition(self, response, 0)
 
     def _on_hardware_emergency_stop(self, _request, response):
         # Latch locally before the first RPC so no later controller request can
@@ -1616,6 +1749,10 @@ class Fr5DirectDriver(Node):
         return response
 
     def _on_hardware_emergency_recover(self, _request, response):
+        if getattr(self, "_workstation_power_off_latched", False):
+            response.success = False
+            response.message = "工作站关闭操作已锁定，请检查控制柜状态"
+            return response
         self._command_fault_at = None
         if self._native_drag_active or self._force_reference_custom_active:
             code = self._stop_native_drag_best_effort("hardware recovery")

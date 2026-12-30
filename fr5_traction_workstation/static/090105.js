@@ -145,9 +145,8 @@ async function shutdownProgram() {
   confirmButton.disabled = true;
   confirmButton.textContent = '正在关闭…';
   try {
-    const response = await fetch('/api/system/shutdown', { method: 'POST' });
-    if (!response.ok) throw new Error('关闭请求失败');
-    $('shutdownPrompt').textContent = '正在停止机械臂控制服务并关闭程序，请稍候。';
+    const result = await postJson('/api/system/shutdown', {load_removed: true});
+    $('shutdownPrompt').textContent = result.message || '已确认下使能，正在关闭程序。';
   } catch (error) {
     confirmButton.disabled = false;
     confirmButton.textContent = '确认关闭';
@@ -650,9 +649,9 @@ window.addEventListener('pageshow', event => {
 
 $('shutdownBtn').addEventListener('click', () => {
   stopLocalInput();
-  $('shutdownPrompt').textContent = '确认关闭工作站程序和机器人控制服务吗？';
+  $('shutdownPrompt').textContent = '系统将停止牵引并确认停稳。只有实际确认绳带松弛、已解除负载，才能确认关闭。仍有负载请取消并先解除。';
   $('confirmShutdownBtn').disabled = false;
-  $('confirmShutdownBtn').textContent = '确认关闭';
+  $('confirmShutdownBtn').textContent = '确认无负载并关闭';
   $('shutdownModal').classList.remove('hidden');
   applyPermissions();
 });

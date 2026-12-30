@@ -168,6 +168,12 @@ async def history() -> dict:
     return {"summaries": []}
 
 
+@app.post("/api/system/shutdown")
+async def preview_shutdown() -> dict:
+    exercise.stop()
+    return {"success": True, "message": "离线演练已停止；无真实机械臂，未发送使能指令。"}
+
+
 @app.get("/api/health")
 async def health() -> dict:
     return {"simulation": True, "fr5_connected": False, "traction_connected": False}

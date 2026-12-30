@@ -60,6 +60,53 @@ if HOLD_INPUT_MODE not in {"device", "digits"}:
     raise ValueError("FR5_HOLD_INPUT_MODE must be device or digits")
 hold_input = HoldInput(supervised_pedal=True)
 logger = logging.getLogger(__name__)
+POWER_LIFECYCLE = os.environ.get("FR5_WORKSTATION_POWER_LIFECYCLE") == "1"
+_power_state = "waiting" if POWER_LIFECYCLE else "inactive"
+_power_message = "等待确认机械臂使能" if POWER_LIFECYCLE else ""
+
+
+def _set_power_state(state: str, message: str) -> None:
+    global _power_state, _power_message
+    _power_state, _power_message = state, message
+
+
+def _power_motion_allowed() -> bool:
+    return not POWER_LIFECYCLE or _power_state == "ready"
+
+
+def _power_manager_stopped(snapshot: dict) -> bool:
+    traction, fr5 = snapshot.get("traction", {}), snapshot.get("fr5", {})
+    return (
+        not snapshot.get("simulation") and snapshot.get("connected") is True
+        and fr5.get("connected") is True and traction.get("connected") is True
+        and all(type(part.get("data_age_ms")) is int and 0 <= part["data_age_ms"] <= 250
+                for part in (fr5, traction))
+        and traction.get("hold_to_move") is True and traction.get("calibrated") is True
+        and traction.get("state") == 1 and traction.get("hold_direction") == 0
+        and traction.get("ready") is True and not traction.get("fault_code")
+    )
+
+
+async def _startup_workstation_power() -> None:
+    # One evaluation after initial confirmed readiness; no retry after a
+    # command has been sent, no fault resets, no automatic resumed movement.
+    while _power_state == "waiting":
+        snapshot = bridge.snapshot(include_history=False)
+        if snapshot.get("traction", {}).get("state") in (9, 10):
+            _set_power_state("blocked", "设备故障或急停，未自动上使能")
+            return
+        if _power_manager_stopped(snapshot):
+            _set_power_state("starting", "正在确认机械臂使能")
+            try:
+                hold_input.stop()
+                bridge.publish_hold(0)
+                result = await asyncio.to_thread(bridge.call, "workstation_power_on")
+            except RosBridgeError as error:
+                _set_power_state("blocked", f"上使能未确认：{error}")
+            else:
+                _set_power_state("ready", result["message"])
+            return
+        await asyncio.sleep(0.1)
 
 OPERATION_NAMES = {
     "/api/traction/prepare": "重新校准",
@@ -226,7 +273,8 @@ async def _sync_startup_settings() -> None:
 async def _recover_transient_faults() -> None:
     recovery = TransientFaultRecovery()
     while True:
-        await asyncio.to_thread(recovery.poll, bridge)
+        if _power_motion_allowed():
+            await asyncio.to_thread(recovery.poll, bridge)
         await asyncio.sleep(0.5)
 
 
@@ -236,6 +284,11 @@ async def _poll_hold_input() -> None:
     try:
         while True:
             pressed = pedal.read() if pedal is not None else None
+            if not _power_motion_allowed():
+                hold_input.stop()
+                bridge.publish_hold(0)
+                await asyncio.sleep(0.04)
+                continue
             previous_direction = hold_input.direction
             feedback = bridge.hold_feedback()
             direction = hold_input.poll(
@@ -263,10 +316,11 @@ async def lifespan(_: FastAPI):
     settings_sync = asyncio.create_task(_sync_startup_settings())
     auto_recovery = asyncio.create_task(_recover_transient_faults())
     pedal_input = asyncio.create_task(_poll_hold_input())
+    power_startup = asyncio.create_task(_startup_workstation_power()) if POWER_LIFECYCLE else None
     try:
         yield
     finally:
-        tasks = (settings_sync, auto_recovery, pedal_input)
+        tasks = (settings_sync, auto_recovery, pedal_input) + ((power_startup,) if power_startup else ())
         for task in tasks:
             task.cancel()
         try:
@@ -342,6 +396,12 @@ class HoldRequest(BaseModel):
 def _workstation_state(*, include_history: bool = True) -> dict:
     snapshot = bridge.snapshot(include_history=include_history)
     snapshot["hold_input_mode"] = HOLD_INPUT_MODE
+    if POWER_LIFECYCLE:
+        snapshot["workstation_power_state"] = _power_state
+        snapshot["workstation_power_message"] = _power_message
+        if not _power_motion_allowed():
+            snapshot["traction"]["ready"] = False
+            snapshot["traction"]["message"] = _power_message
     if HOLD_INPUT_MODE == "device":
         snapshot["pedal_connected"] = hold_input.pedal_connected
     return snapshot
@@ -436,6 +496,9 @@ def history() -> dict:
 
 
 def _call(name: str, target_force_n: float | None = None) -> dict:
+    if name in ("start", "unload", "prepare", "set_target_force", "hardware_emergency_recover",
+                "reset_fault") and not _power_motion_allowed():
+        raise HTTPException(409, "机械臂使能尚未确认或关闭处理中，操作已禁止")
     try:
         return bridge.call(name, target_force_n)
     except RosBridgeError as error:
@@ -451,12 +514,49 @@ def _terminate_workstation() -> None:
     os.kill(target_pid, signal.SIGTERM)
 
 
+class ShutdownRequest(BaseModel):
+    load_removed: bool = False
+
+
 @app.post("/api/system/shutdown")
-async def shutdown_program() -> dict:
+async def shutdown_program(request: ShutdownRequest) -> dict:
+    if not POWER_LIFECYCLE:
+        raise HTTPException(409, "当前不是正式工作站的使能生命周期，未关闭控制服务")
+    if _power_state == "closed":
+        return {"success": True, "message": "工作站正在关闭"}
+    if _power_state in ("starting", "closing"):
+        raise HTTPException(409, "使能操作处理中，请稍候")
+    previous = _power_state
+    was_stopped = _power_manager_stopped(bridge.snapshot(include_history=False)) and hold_input.direction == 0
+    _set_power_state("closing", "正在停止牵引并确认停稳")
     hold_input.stop()
     bridge.publish_hold(0)
+    # Never substitute emergency stop or autonomous unloading.
+    try:
+        await asyncio.to_thread(bridge.call, "stop")
+        deadline = time.monotonic() + 5.0
+        while not _power_manager_stopped(bridge.snapshot(include_history=False)):
+            if time.monotonic() > deadline:
+                raise RosBridgeError("未收到健康、停稳的停止反馈，请检查设备后重试")
+            await asyncio.sleep(0.05)
+        if not request.load_removed or not was_stopped:
+            raise RosBridgeError("已停止牵引；请实际确认绳带完全松弛后再确认关闭")
+    except RosBridgeError as error:
+        _set_power_state(previous if previous != "waiting" else "blocked", str(error))
+        raise HTTPException(409, str(error)) from error
+    try:
+        result = await asyncio.to_thread(bridge.call, "workstation_power_off")
+    except RosBridgeError as error:
+        detail = str(error)
+        if detail.startswith("POWER_NOT_SAFE:"):
+            _set_power_state(previous, detail)
+        else:
+            # Lost reply may mean the command executed; keep input locked.
+            _set_power_state("blocked", f"下使能未确认：{detail}")
+        raise HTTPException(409, detail) from error
+    _set_power_state("closed", result["message"])
     threading.Thread(target=_terminate_workstation, daemon=True).start()
-    return {"success": True, "message": "工作站正在关闭"}
+    return {"success": True, "message": "机械臂已确认下使能，工作站正在关闭"}
 
 
 @app.post("/api/traction/prepare")
@@ -476,6 +576,8 @@ async def pedal_presence(request: PedalPresenceRequest) -> dict:
 
 @app.post("/api/traction/hold")
 async def hold(request: HoldRequest) -> dict:
+    if request.action != "stop" and not _power_motion_allowed():
+        raise HTTPException(409, "正在确认使能或关闭，禁止开始移动")
     if (request.direction == 0) != (request.action == "stop"):
         raise HTTPException(422, "松开指令方向应为 0，按住指令方向应为正向或反向")
     feedback = bridge.hold_feedback()
@@ -519,6 +621,8 @@ def set_target(request: TargetRequest) -> dict:
 
 @app.post("/api/traction/mode")
 def set_operation_mode(request: OperationModeRequest) -> dict:
+    if not _power_motion_allowed():
+        raise HTTPException(409, "机械臂使能尚未确认或关闭处理中，操作已禁止")
     try:
         return bridge.set_operation_mode(request.mode)
     except RosBridgeError as error:
@@ -527,6 +631,8 @@ def set_operation_mode(request: OperationModeRequest) -> dict:
 
 @app.post("/api/traction/enter-mode")
 def enter_operation_mode(request: OperationModeRequest) -> dict:
+    if not _power_motion_allowed():
+        raise HTTPException(409, "机械臂使能尚未确认或关闭处理中，操作已禁止")
     try:
         return bridge.enter_operation_mode(request.mode)
     except RosBridgeError as error:

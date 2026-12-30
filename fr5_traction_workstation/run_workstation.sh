@@ -27,6 +27,12 @@ if [[ ! -f "$ROS_WS/install/setup.bash" ]]; then
   exit 2
 fi
 source "$ROS_WS/install/setup.bash"
+# Only the official workspace opts in, never preview or alternate ROS workspaces.
+if [[ "$(realpath "$ROS_WS")" == "$(realpath "$PROJECT_DIR/ros2_overlay")" && "${FR5_WORKSTATION_POWER_LIFECYCLE:-1}" == 1 ]]; then
+  export FR5_WORKSTATION_POWER_LIFECYCLE=1
+else
+  export FR5_WORKSTATION_POWER_LIFECYCLE=0
+fi
 set -u
 VENV_DIR="${FR5_VENV_DIR:-$WORKSPACE_ROOT/.venv}"
 if [[ ! -f "$VENV_DIR/bin/activate" ]]; then
