@@ -130,6 +130,24 @@ def run_page(test, javascript):
 
 @unittest.skipUnless(NODE, "node is required for browser state tests; set NODE_BINARY")
 class UiBehaviorTest(unittest.TestCase):
+    def test_shutdown_refusal_keeps_the_reason_visible_and_requires_new_consent(self):
+        run_page(self, r"""
+          $('shutdownBtn').listeners.click();
+          let attempts = 0;
+          fetch = async () => {
+            attempts++;
+            return {ok:false, status:409, json:async () => ({detail:'无法验证无载'})};
+          };
+          await $('confirmShutdownBtn').listeners.click();
+          assert.equal(attempts, 1);
+          assert.equal($('shutdownModal').classList.contains('hidden'), false);
+          assert.ok($('shutdownPrompt').textContent.includes('无法验证无载'));
+          assert.equal($('confirmShutdownBtn').disabled, false);
+          $('cancelShutdownBtn').listeners.click();
+          assert.equal($('shutdownModal').classList.contains('hidden'), true);
+        """)
+
+
     def test_pose_estimate_updates_rope_state_at_rest_and_during_motion(self):
         run_page(self, r"""
           const supported = {pose_compensation_enabled: true, pose_compensation_supported: true};

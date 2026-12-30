@@ -156,9 +156,8 @@ async function shutdownProgram() {
     shutdownPending = false;
     confirmButton.disabled = false;
     $('cancelShutdownBtn').disabled = false;
-    confirmButton.textContent = '确认关闭';
-    $('shutdownModal').classList.add('hidden');
-    toast(simpleErrorMessage(error));
+    confirmButton.textContent = '重新确认无负载并关闭';
+    $('shutdownPrompt').textContent = '工作站仍在运行。' + simpleErrorMessage(error);
   }
 }
 

@@ -76,7 +76,6 @@ class Bridge:
         self.stop_wait = None
         self.confirmed_at_ns = None
         self.cabinet_enabled = True
-        self.disabled_only = False
 
     def expect_hold_speed(self, _speed):
         pass
@@ -107,9 +106,6 @@ class Bridge:
         if name == "workstation_power_off":
             self.confirmed_at_ns = kwargs["confirmed_at_ns"]
             assert 0 <= time.monotonic_ns() - self.confirmed_at_ns <= 12_000_000_000
-            self.disabled_only = kwargs["require_already_disabled"]
-            if self.disabled_only and self.cabinet_enabled:
-                raise app.RosBridgeError("POWER_NOT_SAFE: cabinet still enabled, no command")
         if name == "stop" and self.stop_updates:
             self.frame = stopped()
         if name == "workstation_power_off" and self.off_wait:
@@ -147,6 +143,13 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
         await app._startup_workstation_power()
         self.assertEqual(["zero", "workstation_power_on"], self.bridge.calls)
         self.assertEqual(app._power_state, "ready")
+
+    async def test_start_refusal_reports_reason_without_ambiguous_timeout(self):
+        app._set_power_state("waiting", "")
+        self.bridge.fail["workstation_power_on"] = "POWER_NOT_SAFE: 力传感器未激活"
+        await app._startup_workstation_power()
+        self.assertEqual(app._power_state, "blocked")
+        self.assertEqual(app._power_message, "力传感器未激活")
 
     async def test_start_fault_no_command(self):
         app._set_power_state("waiting", "")
@@ -187,16 +190,15 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.terminate.wait(0.2))
         self.assertIsNotNone(self.bridge.confirmed_at_ns)
 
-    async def test_loaded_before_stop_then_slack_still_invalidates_confirmation(self):
+    async def test_manual_confirmation_allows_close_without_force_compensation(self):
         self.bridge.frame["traction"].update(state=6, hold_direction=1, ready=False,
                                             force_vector_n=[0.0, 0.0, 12.0], actual_force_n=12.0)
         self.bridge.stop_updates = True
-        self.assertEqual((await self.close()).status_code, 409)
-        self.assertEqual(self.bridge.calls, ["zero", "stop"])
-        self.assertFalse(self.terminate.is_set())
-        self.assertEqual(app._power_state, "ready")
+        self.assertEqual((await self.close()).status_code, 200)
+        self.assertEqual(self.bridge.calls, ["zero", "stop", "workstation_power_off"])
+        self.assertTrue(self.terminate.wait(0.2))
 
-    async def test_returned_load_during_stop_is_not_ignored_when_slack_again(self):
+    async def test_force_feedback_does_not_gate_manual_close_confirmation(self):
         self.bridge.stop_wait = threading.Event()
         self.bridge.stop_updates = True
         pending = asyncio.create_task(self.close())
@@ -208,9 +210,9 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.12)
         self.bridge.frame = stopped()
         self.bridge.stop_wait.set()
-        self.assertEqual((await pending).status_code, 409)
-        self.assertNotIn("workstation_power_off", self.bridge.calls)
-        self.assertFalse(self.terminate.is_set())
+        self.assertEqual((await pending).status_code, 200)
+        self.assertIn("workstation_power_off", self.bridge.calls)
+        self.assertTrue(self.terminate.wait(0.2))
 
     async def test_stale_feedback_cannot_close(self):
         self.bridge.frame["traction"]["data_age_ms"] = 900
@@ -219,21 +221,23 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("workstation_power_off", self.bridge.calls)
         self.assertFalse(self.terminate.is_set())
 
-    async def test_unsupported_feedback_only_requests_no_op_if_disabled(self):
+    async def test_unsupported_pose_feedback_does_not_block_disable(self):
         for invalid in ({"pose_compensation_supported": False},
                         {"force_vector_n": [0., float("nan"), 0.]}):
             self.bridge.frame = stopped()
             self.bridge.frame["traction"].update(invalid)
             self.bridge.stop_updates = True
-            self.assertEqual((await self.close()).status_code, 409)
-            self.assertTrue(self.bridge.disabled_only)
-        self.assertFalse(self.terminate.is_set())
+            app._set_power_state("ready", "fake")
+            self.bridge.calls.clear()
+            self.assertEqual((await self.close()).status_code, 200)
+            self.assertIn("workstation_power_off", self.bridge.calls)
+            self.assertTrue(self.terminate.wait(0.2))
+            self.terminate.clear()
 
     async def test_already_disabled_can_exit_without_pose_coverage(self):
         self.bridge.cabinet_enabled = False
         self.bridge.frame["traction"]["pose_compensation_supported"] = False
         self.assertEqual((await self.close()).status_code, 200)
-        self.assertTrue(self.bridge.disabled_only)
         self.assertTrue(self.terminate.wait(0.2))
 
     async def test_default_heartbeat_has_no_snapshot_copy(self):
@@ -333,7 +337,6 @@ class TestBoundedBridgeRequest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].confirmed_at_monotonic_ns, confirmed_at)
         self.assertIs(calls[0].operator_confirmed_unloaded, True)
-        self.assertIs(calls[0].require_already_disabled, False)
         with self.assertRaises(RosBridgeError):
             bridge.call("workstation_power_off", confirmed_at_ns=confirmed_at - 13_000_000_000)
         self.assertEqual(len(calls), 1)

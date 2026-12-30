@@ -551,8 +551,7 @@ class RosBridge:
             self._heartbeat_publisher.publish(Empty())
 
     def call(self, name: str, target_force_n: float | None = None,
-             *, confirmed_at_ns: int | None = None,
-             require_already_disabled: bool = False) -> dict[str, Any]:
+             *, confirmed_at_ns: int | None = None) -> dict[str, Any]:
         if not self._started or self._node is None:
             raise RosBridgeError("ROS2牵引系统不可用，请先启动FR5牵引系统")
         client = self._clients.get(name)
@@ -566,7 +565,6 @@ class RosBridge:
                 raise RosBridgeError("POWER_NOT_SAFE: 本次无载确认已超时，未发送下使能请求")
             request.confirmed_at_monotonic_ns = confirmed_at_ns
             request.operator_confirmed_unloaded = True
-            request.require_already_disabled = bool(require_already_disabled)
         if target_force_n is not None:
             request.target_force_n = float(target_force_n)
         future = client.call_async(request)

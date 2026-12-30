@@ -1551,18 +1551,22 @@ class Fr5DirectDriver(Node):
                 time.sleep(0.05)
         return self._robot_motion_readiness_error(expected_mode=mode)
 
-    def _workstation_power_frame_error(self, frame, unloaded):
+    def _workstation_power_frame_error(self, frame):
         if frame is None or not 0 <= time.monotonic() - frame[0] <= 0.25:
             return "实时反馈缺失或过期"
         _, state = frame
-        if (getattr(state, "frame_head", None) != 0x5A5A
-                or not Fr5DirectDriver._recovery_protection_clear(state)
-                or getattr(state, "ft_sensor_active", None) != 1
-                or getattr(state, "rbtEnableState", None) not in (0, 1)
-                or getattr(state, "robot_mode", None) != 1
-                or getattr(state, "robot_state", None) != 1
-                or getattr(state, "program_state", None) != 1):
-            return "控制柜保护、力传感器或手动静止状态未确认"
+        if getattr(state, "frame_head", None) != 0x5A5A:
+            return "控制柜反馈帧无效"
+        if not Fr5DirectDriver._recovery_protection_clear(state):
+            return "控制柜保护状态异常或未知，请检查急停、安全输入和故障码"
+        if getattr(state, "ft_sensor_active", None) != 1:
+            return "力传感器未激活或状态未知"
+        if getattr(state, "rbtEnableState", None) not in (0, 1):
+            return "控制柜使能状态未知"
+        if getattr(state, "robot_mode", None) not in (0, 1):
+            return "控制柜运行模式未知"
+        if getattr(state, "robot_state", None) != 1 or getattr(state, "program_state", None) != 1:
+            return "机械臂或控制柜程序未确认停止"
         if (not getattr(self, "_healthy", False)
                 or any(getattr(self, n, False) for n in (
                     "_hardware_fault_latched", "_hardware_emergency_latched",
@@ -1581,33 +1585,12 @@ class Fr5DirectDriver(Node):
                 or math.hypot(*tcp[:3]) > 2.0
                 or math.hypot(*map(math.radians, tcp[3:])) > 0.02):
             return "关节或末端未停稳"
-        if unloaded:
-            # Use the calibrated pose model and fresh packet, not a tared UI value.
-            model = getattr(self, "_pose_wrench_model", None)
-            pose, wrench = getattr(state, "tl_cur_pos", ()), getattr(state, "ft_sensor_data", ())
-            if (model is None or len(pose) != 6 or len(wrench) < 3
-                    or not all(math.isfinite(v) for v in (*pose, *wrench[:3]))):
-                return "无载力反馈或位姿补偿不可用"
-            try:
-                zero, supported = model.estimate(tuple(v / 1000 for v in pose[:3]),
-                                                 _quaternion_from_rpy_degrees(*pose[3:]))
-                residual = [v-z for v,z in zip(wrench[:3], zero)]
-            except Exception:
-                return "位姿补偿不可用"
-            if not supported or len(residual) != 3 or not all(math.isfinite(v) for v in residual):
-                return "当前姿态无可靠的无载补偿"
-            if math.hypot(*residual) > 1.0:
-                return "检测到剩余载荷，请先人工解除牵引负载"
         return None
 
-    def _shutdown_confirmation_error(self, confirmed_at_ns, needs_unloaded):
+    def _shutdown_confirmation_error(self, confirmed_at_ns):
         now_ns = time.monotonic_ns()
         if type(confirmed_at_ns) is not int or not 0 <= now_ns - confirmed_at_ns <= 12_000_000_000:
             return "本次无载确认已超时或不可用，未发送下使能请求"
-        if needs_unloaded:
-            checked_at, bad_at = getattr(self, "_shutdown_force_check", (0, 0))
-            if not 0 <= now_ns - checked_at <= 250_000_000 or bad_at >= confirmed_at_ns:
-                return "从本次确认起未持续获得可靠无载反馈，本次关闭取消"
         return None
 
     def _record_shutdown_force(self, residual, supported):
@@ -1623,11 +1606,37 @@ class Fr5DirectDriver(Node):
             bad_at = now_ns
         self._shutdown_force_check = (now_ns, bad_at)
 
-    def _workstation_power_transition(self, response, target, confirmed_at_ns=None,
-                                      require_already_disabled=False):
+    def _power_standstill_error(self, initial, initial_mode):
+        # Independent feedback thread supplies fresh frames while this service
+        # holds the single SDK command executor. No new motion starts here.
+        began = time.monotonic()
+        first_at = None
+        while time.monotonic()-began < 1.5:
+            frame = self._recovery_frame
+            error = Fr5DirectDriver._workstation_power_frame_error(self, frame)
+            if error or frame[1].robot_mode != initial_mode or int(frame[1].rbtEnableState) != initial:
+                return error or "运行模式或使能状态发生变化"
+            first_at = frame[0] if first_at is None else first_at
+            if frame[0]-first_at >= 0.30:
+                break
+            time.sleep(0.02)
+        else:
+            return "未获得连续停稳反馈"
+        try:
+            native_clear = not self._native_drag_state() and int(self._last_native_drag_status[2]) == 0
+        except Exception:
+            native_clear = False
+        frame = self._recovery_frame
+        error = Fr5DirectDriver._workstation_power_frame_error(self, frame)
+        if (not native_clear or error or frame[1].robot_mode != initial_mode
+                or int(frame[1].rbtEnableState) != initial):
+            return error or "原生拖拽、运行模式或使能状态未确认"
+        return None
+
+    def _workstation_power_transition(self, response, target, confirmed_at_ns=None):
         response.success = False
         if target == 0:
-            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, False)
+            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns)
             if error:
                 response.message = "POWER_NOT_SAFE: " + error
                 return response
@@ -1636,56 +1645,26 @@ class Fr5DirectDriver(Node):
             response.message = "POWER_NOT_SAFE: 非正式控制栈或关闭使能操作已锁定"
             return response
         frame = self._recovery_frame
-        error = Fr5DirectDriver._workstation_power_frame_error(self, frame, False)
+        error = Fr5DirectDriver._workstation_power_frame_error(self, frame)
         if error:
             response.message = "POWER_NOT_SAFE: " + error
             return response
         initial = int(frame[1].rbtEnableState)
-        if target == 0 and require_already_disabled and initial != 0:
-            response.message = (
-                "POWER_NOT_SAFE: 当前位姿无可靠无载力验证，且机械臂仍上使能；"
-                "未执行下使能，请现场按正常安全流程处理"
-            )
-            return response
-        unloaded = initial != target
+        initial_mode = frame[1].robot_mode
         if target == 0:
-            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, unloaded)
+            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns)
             if error:
                 response.message = "POWER_NOT_SAFE: " + error
                 return response
-        # Independent feedback thread supplies fresh frames while this service
-        # holds the single SDK command executor. No new motion starts here.
-        began = time.monotonic()
-        first_at = None
-        while time.monotonic()-began < 1.5:
-            frame = self._recovery_frame
-            error = Fr5DirectDriver._workstation_power_frame_error(self, frame, unloaded)
-            if error or int(frame[1].rbtEnableState) != initial:
-                response.message = "POWER_NOT_SAFE: " + (error or "使能状态发生变化")
-                return response
-            first_at = frame[0] if first_at is None else first_at
-            if frame[0]-first_at >= 0.30:
-                break
-            time.sleep(0.02)
-        else:
-            response.message = "POWER_NOT_SAFE: 未获得连续停稳反馈"
-            return response
-        try:
-            native_clear = not self._native_drag_state() and int(self._last_native_drag_status[2]) == 0
-        except Exception:
-            native_clear = False
-        frame = self._recovery_frame
-        error = Fr5DirectDriver._workstation_power_frame_error(self, frame, unloaded)
-        if not native_clear or error or int(frame[1].rbtEnableState) != initial:
-            response.message = "POWER_NOT_SAFE: " + (error or "原生拖拽或使能状态未确认")
+        # The page confirmation is the explicit operator no-load consent.
+        # Power state transitions do not depend on pose-force calibration.
+        error = Fr5DirectDriver._power_standstill_error(self, initial, initial_mode)
+        if not error and target == 0:
+            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns)
+        if error:
+            response.message = "POWER_NOT_SAFE: " + error
             return response
         if target == 0:
-            # Read the real force-history gate and confirmation age again
-            # immediately before any irreversible enable-state command.
-            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, unloaded)
-            if error:
-                response.message = "POWER_NOT_SAFE: " + error
-                return response
             # Prevent a delayed activation from undoing a close operation.
             self._workstation_power_off_latched = True
             self._hold_input_armed = False
@@ -1701,7 +1680,7 @@ class Fr5DirectDriver(Node):
             return response
         while time.monotonic()-after < 1.5:
             frame = self._recovery_frame
-            error = Fr5DirectDriver._workstation_power_frame_error(self, frame, unloaded)
+            error = Fr5DirectDriver._workstation_power_frame_error(self, frame)
             if error:
                 self._workstation_power_off_latched = True
                 response.message = "POWER_COMMAND_UNCONFIRMED: " + error
@@ -1725,7 +1704,6 @@ class Fr5DirectDriver(Node):
             return response
         return Fr5DirectDriver._workstation_power_transition(
             self, response, 0, confirmed_at_ns=request.confirmed_at_monotonic_ns,
-            require_already_disabled=request.require_already_disabled,
         )
 
     def _on_hardware_emergency_stop(self, _request, response):
