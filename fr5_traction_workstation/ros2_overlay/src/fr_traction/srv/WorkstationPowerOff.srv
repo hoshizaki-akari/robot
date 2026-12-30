@@ -1,0 +1,7 @@
+# Web operator's one physical-unload confirmation, same-host monotonic clock.
+# Driver refuses a request older than 12 s, including after its final checks.
+uint64 confirmed_at_monotonic_ns
+bool operator_confirmed_unloaded
+---
+bool success
+string message

@@ -3,6 +3,8 @@ import asyncio
 import copy
 import importlib.util
 import threading
+import time
+from types import SimpleNamespace as NS
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -60,7 +62,9 @@ def stopped():
             "fr5": {"connected": True, "data_age_ms": 10},
             "traction": {"connected": True, "data_age_ms": 10, "state": 1,
                          "ready": True, "calibrated": True, "hold_to_move": True,
-                         "hold_direction": 0, "fault_code": ""}}
+                         "hold_direction": 0, "fault_code": "",
+                         "pose_compensation_enabled": True, "pose_compensation_supported": True,
+                         "force_vector_n": [0.0, 0.0, 0.0], "actual_force_n": 0.0}}
 
 
 class Bridge:
@@ -70,6 +74,8 @@ class Bridge:
         self.fail = {}
         self.off_wait = None
         self.stop_updates = False
+        self.stop_wait = None
+        self.confirmed_at_ns = None
 
     def expect_hold_speed(self, _speed):
         pass
@@ -90,8 +96,13 @@ class Bridge:
         assert direction == 0
         self.calls.append("zero")
 
-    def call(self, name, *args):
+    def call(self, name, *args, **kwargs):
         self.calls.append(name)
+        if name == "stop" and self.stop_wait:
+            self.stop_wait.wait(1.0)
+        if name == "workstation_power_off":
+            self.confirmed_at_ns = kwargs["confirmed_at_ns"]
+            assert 0 <= time.monotonic_ns() - self.confirmed_at_ns <= 12_000_000_000
         if name == "stop" and self.stop_updates:
             self.frame = stopped()
         if name == "workstation_power_off" and self.off_wait:
@@ -161,14 +172,48 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app._power_state, "ready")
             self.assertEqual(self.bridge.calls, ["fake_start", "zero", "workstation_power_on", "fake_stop"])
 
-    async def test_active_close_must_stop_then_get_new_confirmation(self):
+    async def test_active_unloaded_close_stops_then_closes_once(self):
         self.bridge.frame["traction"].update(state=6, hold_direction=1, ready=False)
+        self.bridge.stop_updates = True
+        self.assertEqual((await self.close()).status_code, 200)
+        self.assertEqual(self.bridge.calls, ["zero", "stop", "workstation_power_off"])
+        self.assertTrue(self.terminate.wait(0.2))
+        self.assertIsNotNone(self.bridge.confirmed_at_ns)
+
+    async def test_loaded_before_stop_then_slack_still_invalidates_confirmation(self):
+        self.bridge.frame["traction"].update(state=6, hold_direction=1, ready=False,
+                                            force_vector_n=[0.0, 0.0, 12.0], actual_force_n=12.0)
         self.bridge.stop_updates = True
         self.assertEqual((await self.close()).status_code, 409)
         self.assertEqual(self.bridge.calls, ["zero", "stop"])
         self.assertFalse(self.terminate.is_set())
-        self.assertEqual((await self.close()).status_code, 200)
-        self.assertEqual(self.bridge.calls.count("workstation_power_off"), 1)
+        self.assertEqual(app._power_state, "ready")
+
+    async def test_returned_load_during_stop_is_not_ignored_when_slack_again(self):
+        self.bridge.stop_wait = threading.Event()
+        self.bridge.stop_updates = True
+        pending = asyncio.create_task(self.close())
+        for _ in range(100):
+            if "stop" in self.bridge.calls:
+                break
+            await asyncio.sleep(0.005)
+        self.bridge.frame["traction"].update(force_vector_n=[4.,0.,0.], actual_force_n=4.)
+        await asyncio.sleep(0.12)
+        self.bridge.frame = stopped()
+        self.bridge.stop_wait.set()
+        self.assertEqual((await pending).status_code, 409)
+        self.assertNotIn("workstation_power_off", self.bridge.calls)
+        self.assertFalse(self.terminate.is_set())
+
+    async def test_stale_or_unsupported_feedback_is_not_a_zero_load(self):
+        for invalid in ({"pose_compensation_supported": False}, {"data_age_ms": 900},
+                        {"force_vector_n": [0., float("nan"), 0.]}):
+            self.bridge.frame = stopped()
+            self.bridge.frame["traction"].update(invalid)
+            self.bridge.stop_updates = True
+            self.assertEqual((await self.close()).status_code, 409)
+            self.assertNotIn("workstation_power_off", self.bridge.calls)
+        self.assertFalse(self.terminate.is_set())
 
     async def test_close_order_and_idempotency(self):
         self.assertEqual((await self.close()).status_code, 200)
@@ -229,3 +274,37 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.bridge.calls, [])
         self.assertIn("离线", response.json()["message"])
+
+
+
+class TestBoundedBridgeRequest(unittest.TestCase):
+    def test_bridge_carries_confirmation_time_and_rejects_expired(self):
+        from backend.ros_bridge import RosBridge, RosBridgeError
+        calls = []
+
+        class Client:
+            srv_type = NS(Request=NS)
+
+            @staticmethod
+            def wait_for_service(**kwargs):
+                return True
+
+            @staticmethod
+            def call_async(request):
+                calls.append(request)
+                return NS(add_done_callback=lambda cb: cb(None),
+                          result=lambda: NS(success=True, message="fake confirmed"))
+
+        bridge = RosBridge()
+        bridge._started = True
+        bridge._node = NS()
+        bridge._clients = {"workstation_power_off": Client()}
+        bridge.snapshot = stopped
+        confirmed_at = time.monotonic_ns()
+        bridge.call("workstation_power_off", confirmed_at_ns=confirmed_at)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].confirmed_at_monotonic_ns, confirmed_at)
+        self.assertIs(calls[0].operator_confirmed_unloaded, True)
+        with self.assertRaises(RosBridgeError):
+            bridge.call("workstation_power_off", confirmed_at_ns=confirmed_at - 13_000_000_000)
+        self.assertEqual(len(calls), 1)

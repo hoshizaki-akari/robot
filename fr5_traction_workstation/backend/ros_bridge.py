@@ -118,6 +118,12 @@ class RosBridge:
             # It can still run its original constant-force workflow.
             SetOperationMode = None
 
+        try:
+            from fr_traction.srv import WorkstationPowerOff
+        except ImportError:
+            # Old installed interfaces cannot send the new bounded request.
+            WorkstationPowerOff = None
+
         # Uvicorn owns SIGINT/SIGTERM and shuts this context down through
         # the ASGI lifespan, after the pedal task publishes its final stop.
         self._context = Context()
@@ -167,7 +173,6 @@ class RosBridge:
             "start": self._node.create_client(Trigger, "/traction/start"),
             "stop": self._node.create_client(Trigger, "/traction/stop"),
             "workstation_power_on": self._node.create_client(Trigger, "/traction/workstation_power_on"),
-            "workstation_power_off": self._node.create_client(Trigger, "/traction/workstation_power_off"),
             "unload": self._node.create_client(Trigger, "/traction/unload"),
             "set_target_force_limit": self._node.create_client(
                 SetParametersAtomically, "/traction_manager/set_parameters_atomically"
@@ -188,6 +193,10 @@ class RosBridge:
                 SetTargetForce, "/traction/set_target_force"
             ),
         }
+        if WorkstationPowerOff is not None:
+            self._clients["workstation_power_off"] = self._node.create_client(
+                WorkstationPowerOff, "/traction/workstation_power_off"
+            )
         if SetOperationMode is not None:
             self._clients["set_operation_mode"] = self._node.create_client(
                 SetOperationMode, "/traction/set_operation_mode"
@@ -541,7 +550,8 @@ class RosBridge:
 
             self._heartbeat_publisher.publish(Empty())
 
-    def call(self, name: str, target_force_n: float | None = None) -> dict[str, Any]:
+    def call(self, name: str, target_force_n: float | None = None,
+             *, confirmed_at_ns: int | None = None) -> dict[str, Any]:
         if not self._started or self._node is None:
             raise RosBridgeError("ROS2牵引系统不可用，请先启动FR5牵引系统")
         client = self._clients.get(name)
@@ -550,6 +560,11 @@ class RosBridge:
         if not client.wait_for_service(timeout_sec=0.8):
             raise RosBridgeError(f"牵引服务不可用：/traction/{name}")
         request = client.srv_type.Request()
+        if name == "workstation_power_off":
+            if type(confirmed_at_ns) is not int or not 0 <= time.monotonic_ns() - confirmed_at_ns <= 12_000_000_000:
+                raise RosBridgeError("POWER_NOT_SAFE: 本次无载确认已超时，未发送下使能请求")
+            request.confirmed_at_monotonic_ns = confirmed_at_ns
+            request.operator_confirmed_unloaded = True
         if target_force_n is not None:
             request.target_force_n = float(target_force_n)
         future = client.call_async(request)

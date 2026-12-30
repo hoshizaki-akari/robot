@@ -140,15 +140,22 @@ async function postJson(path, body = {}, { keepalive = false, controller, timeou
   }
 }
 
+let shutdownPending = false;
 async function shutdownProgram() {
+  if (shutdownPending) return;
+  shutdownPending = true;
   const confirmButton = $('confirmShutdownBtn');
   confirmButton.disabled = true;
+  $('cancelShutdownBtn').disabled = true;
   confirmButton.textContent = '正在关闭…';
+  $('shutdownPrompt').textContent = '正在停止牵引并确认下使能，请保持绳带无载。不需要再次点击。';
   try {
     const result = await postJson('/api/system/shutdown', {load_removed: true});
     $('shutdownPrompt').textContent = result.message || '已确认下使能，正在关闭程序。';
   } catch (error) {
+    shutdownPending = false;
     confirmButton.disabled = false;
+    $('cancelShutdownBtn').disabled = false;
     confirmButton.textContent = '确认关闭';
     $('shutdownModal').classList.add('hidden');
     toast(simpleErrorMessage(error));
@@ -648,14 +655,16 @@ window.addEventListener('pageshow', event => {
 });
 
 $('shutdownBtn').addEventListener('click', () => {
+  if (shutdownPending) return;
   stopLocalInput();
-  $('shutdownPrompt').textContent = '系统将停止牵引并确认停稳。只有实际确认绳带松弛、已解除负载，才能确认关闭。仍有负载请取消并先解除。';
+  $('shutdownPrompt').textContent = '请确认绳带已松弛、没有牵引负载，并在关闭过程中保持无载。确认一次后系统自动停止、确认下使能并关闭。仍有负载请先解除。';
   $('confirmShutdownBtn').disabled = false;
   $('confirmShutdownBtn').textContent = '确认无负载并关闭';
   $('shutdownModal').classList.remove('hidden');
   applyPermissions();
 });
 $('cancelShutdownBtn').addEventListener('click', () => {
+  if (shutdownPending) return;
   $('shutdownModal').classList.add('hidden');
   applyPermissions();
 });

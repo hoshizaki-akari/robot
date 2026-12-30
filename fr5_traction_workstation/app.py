@@ -87,6 +87,29 @@ def _power_manager_stopped(snapshot: dict) -> bool:
     )
 
 
+def _shutdown_load_error(snapshot: dict) -> str | None:
+    # This is a contradiction check, not a substitute for the operator's
+    # physical confirmation. The driver independently checks raw feedback.
+    traction, fr5 = snapshot.get("traction", {}), snapshot.get("fr5", {})
+    if (snapshot.get("simulation") or snapshot.get("connected") is not True
+            or not all(part.get("connected") is True
+                       and type(part.get("data_age_ms")) is int
+                       and 0 <= part["data_age_ms"] <= 250 for part in (fr5, traction))
+            or traction.get("state") in (9, 10) or traction.get("fault_code")
+            or traction.get("pose_compensation_enabled") is not True
+            or traction.get("pose_compensation_supported") is not True):
+        return "力或运动反馈不可用，关闭确认已失效"
+    force = traction.get("force_vector_n")
+    actual = traction.get("actual_force_n")
+    if (not isinstance(force, (list, tuple)) or len(force) != 3
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in force)
+            or not isinstance(actual, (int, float)) or not math.isfinite(actual)):
+        return "无法确认有效的无载力反馈，关闭确认已失效"
+    if math.hypot(*force) > 1.0 or abs(actual) > 1.0:
+        return "检测到剩余载荷，已停止牵引；本次关闭取消，请解除负载"
+    return None
+
+
 async def _startup_workstation_power() -> None:
     # One evaluation after initial confirmed readiness; no retry after a
     # command has been sent, no fault resets, no automatic resumed movement.
@@ -527,25 +550,41 @@ async def shutdown_program(request: ShutdownRequest) -> dict:
     if _power_state in ("starting", "closing"):
         raise HTTPException(409, "使能操作处理中，请稍候")
     previous = _power_state
-    was_stopped = _power_manager_stopped(bridge.snapshot(include_history=False)) and hold_input.direction == 0
-    _set_power_state("closing", "正在停止牵引并确认停稳")
+    confirmed_at_ns = time.monotonic_ns()
+    load_error = _shutdown_load_error(bridge.snapshot(include_history=False))
+    _set_power_state("closing", "正在停止牵引并确认停稳，请保持绳带无载")
     hold_input.stop()
     bridge.publish_hold(0)
+    # One confirmation starts one controlled stop and bounded shutdown.
+    # Monitor while the stop service is still processing; any contradiction
+    # invalidates this confirmation even if the reading later recovers.
     # Never substitute emergency stop or autonomous unloading.
     try:
-        await asyncio.to_thread(bridge.call, "stop")
+        stop_task = asyncio.create_task(asyncio.to_thread(bridge.call, "stop"))
+        while not stop_task.done():
+            load_error = load_error or _shutdown_load_error(bridge.snapshot(include_history=False))
+            await asyncio.sleep(0.05)
+        await stop_task
         deadline = time.monotonic() + 5.0
-        while not _power_manager_stopped(bridge.snapshot(include_history=False)):
+        while True:
+            snapshot = bridge.snapshot(include_history=False)
+            load_error = load_error or _shutdown_load_error(snapshot)
+            if _power_manager_stopped(snapshot):
+                break
             if time.monotonic() > deadline:
                 raise RosBridgeError("未收到健康、停稳的停止反馈，请检查设备后重试")
             await asyncio.sleep(0.05)
-        if not request.load_removed or not was_stopped:
-            raise RosBridgeError("已停止牵引；请实际确认绳带完全松弛后再确认关闭")
+        if not request.load_removed:
+            raise RosBridgeError("已停止牵引；未收到操作者实体无载确认，本次关闭取消")
+        if load_error:
+            raise RosBridgeError(load_error)
     except RosBridgeError as error:
         _set_power_state(previous if previous != "waiting" else "blocked", str(error))
         raise HTTPException(409, str(error)) from error
     try:
-        result = await asyncio.to_thread(bridge.call, "workstation_power_off")
+        result = await asyncio.to_thread(
+            bridge.call, "workstation_power_off", confirmed_at_ns=confirmed_at_ns
+        )
     except RosBridgeError as error:
         detail = str(error)
         if detail.startswith("POWER_NOT_SAFE:"):

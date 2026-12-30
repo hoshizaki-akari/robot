@@ -18,6 +18,7 @@ class Fake:
         self._healthy = True
         self._hold_intent_direction = 0
         self._workstation_power_off_latched = False
+        self._shutdown_force_check = (int(self.now*1e9), 0)
         self._pose_wrench_model = NS(estimate=lambda p, q: ([0,0,0], True))
         self._last_native_drag_status = (0,0,0)
         self.state = NS(frame_head=0x5A5A, EmergencyStop=0, main_code=0, sub_code=0,
@@ -37,6 +38,7 @@ class Fake:
         self.now += seconds
         if self.advance:
             self._recovery_frame = (self.now, NS(**vars(self.state)))
+            D._record_shutdown_force(self, self.state.ft_sensor_data[:3], True)
 
     def _run_hardware_command(self, name, target):
         self.calls.append((name,target))
@@ -44,9 +46,12 @@ class Fake:
             self.state.rbtEnableState = target
         return self.code, "fake"
 
-    def run(self, target):
-        with patch.object(m, "time", NS(monotonic=lambda: self.now, sleep=self.sleep)):
-            return D._workstation_power_transition(self, NS(), target)
+    def run(self, target, confirmed_at_ns=None):
+        if confirmed_at_ns is None:
+            confirmed_at_ns = int(self.now*1e9)
+        with patch.object(m, "time", NS(monotonic=lambda: self.now,
+                                        monotonic_ns=lambda: int(self.now*1e9), sleep=self.sleep)):
+            return D._workstation_power_transition(self, NS(), target, confirmed_at_ns)
 
 
 @pytest.mark.parametrize("initial,target,calls", [(0,1,[("RobotEnable",1)]), (1,1,[]),
@@ -106,3 +111,42 @@ def test_active_servo_or_native_drag_refuses():
     f=Fake()
     f._native_drag_state=lambda: True
     assert not f.run(0).success and not f.calls
+
+
+
+def test_expired_confirmation_before_or_during_driver_checks_has_no_command():
+    for age in (13.0, 11.85):
+        f = Fake()
+        response = f.run(0, confirmed_at_ns=int((f.now-age)*1e9))
+        assert not response.success and not f.calls
+        assert "超时" in response.message
+
+
+def test_force_violation_after_confirmation_is_sticky_even_when_slack_returns():
+    f = Fake()
+    confirmed_at_ns = int(f.now*1e9)
+    with patch.object(m, "time", NS(monotonic_ns=lambda: int(f.now*1e9))):
+        f.now += 0.01
+        D._record_shutdown_force(f, [0, 0, 8], True)
+        f.now += 0.01
+        D._record_shutdown_force(f, [0, 0, 0], True)
+    response = f.run(0, confirmed_at_ns)
+    assert not response.success and not f.calls
+    assert "未持续" in response.message
+
+
+def test_sensor_gap_after_confirmation_is_sticky():
+    f = Fake()
+    confirmed_at_ns = int(f.now*1e9)
+    with patch.object(m, "time", NS(monotonic_ns=lambda: int(f.now*1e9))):
+        f.now += 0.30
+        D._record_shutdown_force(f, [0, 0, 0], True)
+        f._recovery_frame = (f.now, f.state)
+    response = f.run(0, confirmed_at_ns)
+    assert not response.success and not f.calls
+
+
+def test_service_without_operator_confirmation_refuses():
+    f = Fake()
+    response = D._on_workstation_power_off(f, NS(operator_confirmed_unloaded=False), NS())
+    assert not response.success and not f.calls

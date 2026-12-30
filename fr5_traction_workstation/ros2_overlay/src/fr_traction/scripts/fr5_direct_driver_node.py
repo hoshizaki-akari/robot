@@ -218,6 +218,8 @@ class Fr5DirectDriver(Node):
     """Own the FR SDK connection and expose the existing ROS interface."""
 
     def __init__(self):
+        # Refuse stale generated ROS interfaces before opening the SDK.
+        from fr_traction.srv import WorkstationPowerOff
         super().__init__("fr5_direct_driver")
         robot_ip = self.declare_parameter("robot_ip", "192.168.58.2").value
         sdk_path = self.declare_parameter(
@@ -512,7 +514,7 @@ class Fr5DirectDriver(Node):
             Trigger, "/traction/auto_recovery_check", self._on_auto_recovery_check
         )
         self.create_service(Trigger, "/traction/workstation_power_on", self._on_workstation_power_on)
-        self.create_service(Trigger, "/traction/workstation_power_off", self._on_workstation_power_off)
+        self.create_service(WorkstationPowerOff, "/traction/workstation_power_off", self._on_workstation_power_off)
         self.create_service(
             Trigger,
             "/traction/hardware_emergency_stop",
@@ -622,6 +624,8 @@ class Fr5DirectDriver(Node):
         self._hardware_fault_latched = False
         self._hardware_emergency_latched = False
         self._workstation_power_off_latched = False
+        # (most recent checked force sample, most recent contradiction).
+        self._shutdown_force_check = (0, 0)
         self._last_tick = time.monotonic()
         self._feedback_stop_event = threading.Event()
         self._feedback_fault_stop_requested = threading.Event()
@@ -1596,8 +1600,36 @@ class Fr5DirectDriver(Node):
                 return "检测到剩余载荷，请先人工解除牵引负载"
         return None
 
-    def _workstation_power_transition(self, response, target):
+    def _shutdown_confirmation_error(self, confirmed_at_ns, needs_unloaded):
+        now_ns = time.monotonic_ns()
+        if type(confirmed_at_ns) is not int or not 0 <= now_ns - confirmed_at_ns <= 12_000_000_000:
+            return "本次无载确认已超时或不可用，未发送下使能请求"
+        if needs_unloaded:
+            checked_at, bad_at = getattr(self, "_shutdown_force_check", (0, 0))
+            if not 0 <= now_ns - checked_at <= 250_000_000 or bad_at >= confirmed_at_ns:
+                return "从本次确认起未持续获得可靠无载反馈，本次关闭取消"
+        return None
+
+    def _record_shutdown_force(self, residual, supported):
+        now_ns = time.monotonic_ns()
+        checked_at, bad_at = getattr(self, "_shutdown_force_check", (0, 0))
+        # Mark any observed excess load, unsupported compensation or
+        # interruption. A later low reading cannot revive an old consent.
+        if (checked_at and now_ns - checked_at > 250_000_000
+                or not supported or len(residual) != 3
+                or not all(math.isfinite(v) for v in residual)
+                or math.hypot(*residual) > 1.0
+                or getattr(self, "_force_reference_custom_active", False)):
+            bad_at = now_ns
+        self._shutdown_force_check = (now_ns, bad_at)
+
+    def _workstation_power_transition(self, response, target, confirmed_at_ns=None):
         response.success = False
+        if target == 0:
+            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, False)
+            if error:
+                response.message = "POWER_NOT_SAFE: " + error
+                return response
         if not getattr(self, "_hold_to_move", False) or (
                 target == 1 and getattr(self, "_workstation_power_off_latched", False)):
             response.message = "POWER_NOT_SAFE: 非正式控制栈或关闭使能操作已锁定"
@@ -1609,6 +1641,11 @@ class Fr5DirectDriver(Node):
             return response
         initial = int(frame[1].rbtEnableState)
         unloaded = initial != target
+        if target == 0:
+            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, unloaded)
+            if error:
+                response.message = "POWER_NOT_SAFE: " + error
+                return response
         # Independent feedback thread supplies fresh frames while this service
         # holds the single SDK command executor. No new motion starts here.
         began = time.monotonic()
@@ -1636,6 +1673,12 @@ class Fr5DirectDriver(Node):
             response.message = "POWER_NOT_SAFE: " + (error or "原生拖拽或使能状态未确认")
             return response
         if target == 0:
+            # Read the real force-history gate and confirmation age again
+            # immediately before any irreversible enable-state command.
+            error = Fr5DirectDriver._shutdown_confirmation_error(self, confirmed_at_ns, unloaded)
+            if error:
+                response.message = "POWER_NOT_SAFE: " + error
+                return response
             # Prevent a delayed activation from undoing a close operation.
             self._workstation_power_off_latched = True
             self._hold_input_armed = False
@@ -1668,8 +1711,14 @@ class Fr5DirectDriver(Node):
     def _on_workstation_power_on(self, _request, response):
         return Fr5DirectDriver._workstation_power_transition(self, response, 1)
 
-    def _on_workstation_power_off(self, _request, response):
-        return Fr5DirectDriver._workstation_power_transition(self, response, 0)
+    def _on_workstation_power_off(self, request, response):
+        if getattr(request, "operator_confirmed_unloaded", False) is not True:
+            response.success = False
+            response.message = "POWER_NOT_SAFE: 未收到操作者实体无载确认"
+            return response
+        return Fr5DirectDriver._workstation_power_transition(
+            self, response, 0, confirmed_at_ns=request.confirmed_at_monotonic_ns
+        )
 
     def _on_hardware_emergency_stop(self, _request, response):
         # Latch locally before the first RPC so no later controller request can
@@ -2115,6 +2164,7 @@ class Fr5DirectDriver(Node):
         ee_message.pose.orientation.x, ee_message.pose.orientation.y = quaternion[:2]
         ee_message.pose.orientation.z, ee_message.pose.orientation.w = quaternion[2:]
         model = getattr(self, "_pose_wrench_model", None)
+        residual, supported = (), False
         if model is not None and all(map(math.isfinite, pose)):
             zero, supported = model.estimate(tuple(value / 1000 for value in pose[:3]), quaternion)
             residual = [measured - baseline for measured, baseline in zip(wrench[:3], zero)]
@@ -2123,6 +2173,7 @@ class Fr5DirectDriver(Node):
                 header=wrench_message.header, wrench=Wrench(force=force, torque=wrench_message.wrench.torque)
             )
             self._pose_wrench_pub.publish(self._pose_wrench_message_type(wrench=corrected, supported=supported))
+        Fr5DirectDriver._record_shutdown_force(self, residual, supported)
         if tcp_speed is not None:
             linear = ee_message.twist.linear
             angular = ee_message.twist.angular

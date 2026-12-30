@@ -29,6 +29,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TractionHistory.msg"
   "srv/SetTargetForce.srv"
   "srv/SetOperationMode.srv"
+  "srv/WorkstationPowerOff.srv"
   DEPENDENCIES builtin_interfaces geometry_msgs std_msgs
 )
 
