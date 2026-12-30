@@ -235,3 +235,43 @@ def test_manual_confirmation_expiry_still_prevents_disable():
     f = Fake(robot_mode=0)
     assert not f.run(0, int((f.now - 13.0) * 1e9)).success
     assert f.calls == []
+
+
+def pending_enable():
+    f = Fake(0)
+    f.confirm = False
+    result = f.run(1)
+    assert not result.success and result.message == "POWER_ENABLE_PENDING"
+    return f
+
+
+def status(f):
+    with patch.object(m.time, "monotonic", lambda: f.now):
+        return D._on_workstation_power_status(f, None, NS())
+
+
+def test_enable_delayed_feedback_observes_without_resending():
+    f = pending_enable()
+    for _ in range(300):
+        f.sleep(0.2)
+        assert status(f).message == "POWER_ENABLE_PENDING"
+    assert not f.run(1).success
+    f.state.rbtEnableState = 1
+    f.sleep(0.02)
+    assert status(f).success
+    assert f.calls == [("RobotEnable", 1)]
+
+
+def test_pending_enable_stale_feedback_blocks():
+    f = pending_enable()
+    f.now += 1
+    assert "过期" in status(f).message
+    assert f._workstation_power_off_latched
+
+
+def test_shutdown_supersedes_pending_enable():
+    f = pending_enable()
+    f.confirm = True
+    assert f.run(0).success
+    assert not status(f).success
+    assert f.calls == [("RobotEnable", 1), ("RobotEnable", 0)]

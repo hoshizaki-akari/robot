@@ -513,6 +513,7 @@ class Fr5DirectDriver(Node):
         self.create_service(
             Trigger, "/traction/auto_recovery_check", self._on_auto_recovery_check
         )
+        self.create_service(Trigger, "/traction/workstation_power_status", self._on_workstation_power_status)
         self.create_service(Trigger, "/traction/workstation_power_on", self._on_workstation_power_on)
         self.create_service(WorkstationPowerOff, "/traction/workstation_power_off", self._on_workstation_power_off)
         self.create_service(
@@ -624,6 +625,7 @@ class Fr5DirectDriver(Node):
         self._hardware_fault_latched = False
         self._hardware_emergency_latched = False
         self._workstation_power_off_latched = False
+        self._enable_pending_since = None
         # (most recent checked force sample, most recent contradiction).
         self._shutdown_force_check = (0, 0)
         self._last_tick = time.monotonic()
@@ -1668,7 +1670,11 @@ class Fr5DirectDriver(Node):
             # Prevent a delayed activation from undoing a close operation.
             self._workstation_power_off_latched = True
             self._hold_input_armed = False
-        if initial == target:
+        pending = getattr(self, "_enable_pending_since", None) is not None
+        if pending and target:
+            return Fr5DirectDriver._on_workstation_power_status(self, None, response)
+        # A pending enable must be superseded by an explicit disable on close.
+        if initial == target and not pending:
             response.success = True
             response.message = "机械臂已上使能，保持" if target else "机械臂已下使能"
             return response
@@ -1678,7 +1684,10 @@ class Fr5DirectDriver(Node):
             self._workstation_power_off_latched = True
             response.message = f"POWER_COMMAND_UNCONFIRMED: 使能请求未确认 ({code if code is not None else detail})"
             return response
-        while time.monotonic()-after < 1.5:
+        if target:
+            self._enable_pending_since = after
+        # Yield the executor to stop and shutdown services if enabling is slow.
+        while time.monotonic() - after < 1.5:
             frame = self._recovery_frame
             error = Fr5DirectDriver._workstation_power_frame_error(self, frame)
             if error:
@@ -1686,12 +1695,35 @@ class Fr5DirectDriver(Node):
                 response.message = "POWER_COMMAND_UNCONFIRMED: " + error
                 return response
             if frame[0] > after and int(frame[1].rbtEnableState) == target:
+                self._enable_pending_since = None
                 response.success = True
                 response.message = "机械臂已上使能" if target else "机械臂已下使能"
                 return response
             time.sleep(0.02)
+        if target:
+            return Fr5DirectDriver._on_workstation_power_status(self, None, response)
         self._workstation_power_off_latched = True
         response.message = "POWER_COMMAND_UNCONFIRMED: 控制柜新反馈未确认目标使能状态"
+        return response
+
+    def _on_workstation_power_status(self, _request, response):
+        """Read-only confirmation of a previously acknowledged enable command."""
+        response.success = False
+        after = getattr(self, "_enable_pending_since", None)
+        if after is None or self._workstation_power_off_latched:
+            response.message = "POWER_NOT_SAFE: 没有待确认的上使能请求"
+            return response
+        frame = self._recovery_frame
+        error = Fr5DirectDriver._workstation_power_frame_error(self, frame)
+        if error:
+            self._workstation_power_off_latched = True
+            response.message = "POWER_COMMAND_UNCONFIRMED: " + error
+        elif frame[0] > after and int(frame[1].rbtEnableState) == 1:
+            self._enable_pending_since = None
+            response.success = True
+            response.message = "机械臂已上使能"
+        else:
+            response.message = "POWER_ENABLE_PENDING"
         return response
 
     def _on_workstation_power_on(self, _request, response):

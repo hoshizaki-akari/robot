@@ -118,15 +118,34 @@ async def _startup_workstation_power() -> None:
             try:
                 hold_input.stop()
                 bridge.publish_hold(0)
-                result = await asyncio.to_thread(bridge.call, "workstation_power_on")
+                service = "workstation_power_on"
+                while True:
+                    try:
+                        result = await asyncio.to_thread(bridge.call, service)
+                        break
+                    except RosBridgeError as pending:
+                        if str(pending) != "POWER_ENABLE_PENDING":
+                            raise
+                    if _power_state not in ("starting", "confirming"):
+                        return
+                    _set_power_state("confirming", "等待控制柜确认上使能")
+                    service = "workstation_power_status"
+                    await asyncio.sleep(0.2)
+                    if _power_state != "confirming":
+                        return
+                    if not _power_manager_stopped(bridge.snapshot(include_history=False)):
+                        raise RosBridgeError("牵引状态或停稳反馈异常")
             except RosBridgeError as error:
+                if _power_state not in ("starting", "confirming"):
+                    return
                 detail = str(error)
                 if detail.startswith("POWER_NOT_SAFE:"):
                     _set_power_state("blocked", detail.removeprefix("POWER_NOT_SAFE:").strip())
                 else:
                     _set_power_state("blocked", f"上使能未确认：{detail}")
             else:
-                _set_power_state("ready", result["message"])
+                if _power_state in ("starting", "confirming"):
+                    _set_power_state("ready", result["message"])
             return
         await asyncio.sleep(0.1)
 
@@ -548,7 +567,7 @@ async def shutdown_program(request: ShutdownRequest) -> dict:
         return {"success": True, "message": "工作站正在关闭"}
     if _power_state in ("starting", "closing"):
         raise HTTPException(409, "使能操作处理中，请稍候")
-    previous = _power_state
+    previous = "blocked" if _power_state == "confirming" else _power_state
     confirmed_at_ns = time.monotonic_ns()
     load_error = None
 

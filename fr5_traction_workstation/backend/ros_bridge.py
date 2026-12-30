@@ -172,6 +172,7 @@ class RosBridge:
             "prepare": self._node.create_client(Trigger, "/traction/prepare"),
             "start": self._node.create_client(Trigger, "/traction/start"),
             "stop": self._node.create_client(Trigger, "/traction/stop"),
+            "workstation_power_status": self._node.create_client(Trigger, "/traction/workstation_power_status"),
             "workstation_power_on": self._node.create_client(Trigger, "/traction/workstation_power_on"),
             "unload": self._node.create_client(Trigger, "/traction/unload"),
             "set_target_force_limit": self._node.create_client(

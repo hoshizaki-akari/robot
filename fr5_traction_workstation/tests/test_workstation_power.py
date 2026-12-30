@@ -137,6 +137,27 @@ class WebPower(unittest.IsolatedAsyncioTestCase):
     async def close(self, confirmed=True):
         return await self.client.post("/api/system/shutdown", json={"load_removed": confirmed})
 
+    async def test_pending_enable_polls_only_status(self):
+        app._set_power_state("waiting", "")
+        self.bridge.fail["workstation_power_on"] = "POWER_ENABLE_PENDING"
+        await app._startup_workstation_power()
+        self.assertEqual(["zero", "workstation_power_on", "workstation_power_status"], self.bridge.calls)
+        self.assertEqual(app._power_state, "ready")
+
+    async def test_close_cancels_pending_confirmation(self):
+        app._set_power_state("waiting", "")
+        self.bridge.fail["workstation_power_on"] = "POWER_ENABLE_PENDING"
+        task = asyncio.create_task(app._startup_workstation_power())
+        for _ in range(100):
+            if app._power_state == "confirming":
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(app._power_state, "confirming")
+        self.assertEqual((await self.close()).status_code, 200)
+        await task
+        self.assertEqual(app._power_state, "closed")
+        self.assertNotIn("workstation_power_status", self.bridge.calls)
+
     async def test_start_is_one_call(self):
         app._set_power_state("waiting", "")
         await app._startup_workstation_power()
