@@ -3,7 +3,15 @@
 # Closing the dedicated Firefox window stops both background services.
 set -Eeuo pipefail
 
+KIOSK_SESSION=0
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${1:-}" in
+  --kiosk) exec bash "$PROJECT_DIR/scripts/tablet_kiosk_session.sh" ;;
+  --kiosk-worker) KIOSK_SESSION=1 ;;
+  "") ;;
+  *) printf '用法：%s [--kiosk]\n' "$0" >&2; exit 2 ;;
+esac
+
 WORKSPACE_ROOT="$(cd "$PROJECT_DIR/.." && pwd)"
 RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/fr5-traction-$UID"
 LOG_DIR="$HOME/.local/state/fr5-traction/logs"
@@ -17,6 +25,7 @@ FR5_ROS_WS="$PROJECT_DIR/ros2_overlay"
 ROS_PID=""
 WEB_PID=""
 FIREFOX_PID=""
+SPLASH_PID=""
 DRIVER_CONNECTED=0
 CONNECTING=0
 ROS_ATTEMPT=0
@@ -25,16 +34,28 @@ NEXT_ROS_ATTEMPT=0
 DRIVER_DEADLINE=0
 
 mkdir -p "$RUN_DIR" "$LOG_DIR" "$PROFILE_DIR"
-START_STAMP="$(date +%Y%m%d_%H%M%S)"
+START_STAMP="$(date +%Y%m%d_%H%M%S)-$$"
+LAUNCH_ID="$START_STAMP"
 ROS_LOG="$LOG_DIR/ros_$START_STAMP.log"
 WEB_LOG="$LOG_DIR/web_$START_STAMP.log"
 FIREFOX_LOG="$LOG_DIR/firefox_$START_STAMP.log"
 STARTUP_LOG="$LOG_DIR/startup_$START_STAMP.log"
 
+hide_splash() {
+  if [[ -n "$SPLASH_PID" ]]; then
+    kill -TERM "$SPLASH_PID" 2>/dev/null || true
+    wait "$SPLASH_PID" 2>/dev/null || true
+    SPLASH_PID=""
+  fi
+}
+
 show_error() {
   local message="$1"
-  zenity --error --title="骨伤牵引机器人工作站" --text="$message" 2>/dev/null || true
-  printf '%s\n' "$message" >&2
+  hide_splash
+  printf '%b\n' "$message" >&2
+  if (( ! KIOSK_SESSION )); then
+    zenity --error --title="骨伤牵引机器人工作站" --text="$message" 2>/dev/null || true
+  fi
 }
 
 if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
@@ -45,6 +66,10 @@ URL="http://127.0.0.1:$((10#$PORT))/"
 
 exec 9>"$RUN_DIR/supervisor.lock"
 if ! flock -n 9; then
+  if (( KIOSK_SESSION )); then
+    show_error "工作站已在另一个会话运行，请退出原工作站后重试。"
+    exit 4
+  fi
   notify-send "骨伤牵引机器人工作站" "工作站已启动，请使用已有界面。" 2>/dev/null || true
   exit 0
 fi
@@ -72,12 +97,22 @@ stop_group() {
 
 cleanup() {
   trap - EXIT INT TERM
+  hide_splash
   [[ -n "$FIREFOX_PID" ]] && kill -TERM "$FIREFOX_PID" 2>/dev/null || true
   stop_group "$WEB_PID" || printf '未能确认网页进程组已退出：%s\n' "$WEB_PID" >&2
   stop_group "$ROS_PID" || printf '未能确认 ROS 进程组已退出：%s\n' "$ROS_PID" >&2
 }
 trap cleanup EXIT
 trap 'exit 0' INT TERM
+
+splash_args=()
+if (( KIOSK_SESSION )); then
+  splash_args+=(--fullscreen)
+fi
+if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && -r "$PROJECT_DIR/scripts/tablet_splash.py" ]]; then
+  /usr/bin/python3 "$PROJECT_DIR/scripts/tablet_splash.py" "${splash_args[@]}" 9>&- >>"$STARTUP_LOG" 2>&1 &
+  SPLASH_PID=$!
+fi
 
 for required in \
   /opt/ros/humble/setup.bash \
@@ -122,6 +157,10 @@ for _ in {1..60}; do
   kill -0 "$WEB_PID" 2>/dev/null || {
     if wait "$WEB_PID" && grep -Fxq "工作站已在运行：$URL" "$WEB_LOG"; then
       WEB_PID=""
+      if (( KIOSK_SESSION )); then
+        show_error "网页已由另一个工作站进程提供，请关闭原工作站后重试。\n日志：$WEB_LOG"
+        exit 4
+      fi
       notify-send "骨伤牵引机器人工作站" "工作站已启动，请使用已有界面。$URL" 2>/dev/null || true
       exit 0
     fi
@@ -142,12 +181,30 @@ if [[ "$(tail -n 1 "$PROFILE_DIR/user.js" 2>/dev/null || true)" != "$proxy_prefe
   printf '\n%s\n' "$proxy_preference" >> "$PROFILE_DIR/user.js"
 fi
 notify-send "骨伤牵引机器人工作站" "正在打开操作页面，等待机械臂连接。" 2>/dev/null || true
-firefox --kiosk --no-remote --profile "$PROFILE_DIR" "${URL}?launch=$START_STAMP" 9>&- >"$FIREFOX_LOG" 2>&1 &
+firefox --kiosk --no-remote --profile "$PROFILE_DIR" "${URL}?launch=$LAUNCH_ID" 9>&- >"$FIREFOX_LOG" 2>&1 &
 FIREFOX_PID=$!
 
 log_startup() {
   printf '%s %s\n' "$(date --iso-8601=seconds)" "$1" >> "$STARTUP_LOG"
 }
+
+browser_deadline=$((SECONDS + 30))
+while ! grep -Fq "GET /api/health?launch_ready=$LAUNCH_ID HTTP/1.1\" 200 " "$WEB_LOG"; do
+  if ! kill -0 "$FIREFOX_PID" 2>/dev/null; then
+    firefox_status=0
+    wait "$FIREFOX_PID" || firefox_status=$?
+    FIREFOX_PID=""
+    show_error "Firefox 在工作站页面载入前退出（退出码 $firefox_status）。\n浏览器日志：$FIREFOX_LOG"
+    tail -n 6 -- "$FIREFOX_LOG" >&2 || true
+    exit 6
+  fi
+  if ! kill -0 "$WEB_PID" 2>/dev/null || (( SECONDS >= browser_deadline )); then
+    show_error "Firefox 未确认载入工作站页面。\n网页日志：$WEB_LOG\n浏览器日志：$FIREFOX_LOG"
+    exit 6
+  fi
+  sleep 0.15
+done
+hide_splash
 
 log_startup "网页已启动，等待机械臂 $ROBOT_IP:20003；关闭界面将取消等待。"
 while kill -0 "$FIREFOX_PID" 2>/dev/null; do

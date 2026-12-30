@@ -342,5 +342,13 @@
   <script type="module" src="/assets/robot_viewer.js?v=20260922-tool-mount-correction"></script>
   <script src="/assets/foot_pedal.js?v=hold-renewal-2"></script>
   <script src="/assets/090105.js?v=power-check-3"></script>
+  <script>
+    {
+      const launch = new URLSearchParams(location.search).get('launch');
+      if (/^\d{8}_\d{6}-\d+$/.test(launch)) {
+        fetch('/api/health?launch_ready=' + launch, {cache: 'no-store'}).catch(() => {});
+      }
+    }
+  </script>
 </body>
 </html>

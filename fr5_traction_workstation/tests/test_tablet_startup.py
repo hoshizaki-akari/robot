@@ -34,6 +34,14 @@ if kind == "snap":
 if kind in ("notify-send", "zenity"):
     (root / f"{kind}_message").write_text(" ".join(sys.argv[2:]))
     sys.exit(0)
+if kind == "splash" and "--recovery-log" in sys.argv:
+    (root / "recovery_pid").write_text(str(os.getpid()))
+    (root / "recovery_log").write_text(sys.argv[-1])
+    if (root / "fail_recovery").exists():
+        sys.exit(1)
+    while not (root / "recovery_choice").exists():
+        time.sleep(0.03)
+    sys.exit(int((root / "recovery_choice").read_text()))
 (root / f"{kind}_pid").write_text(str(os.getpid()))
 if kind == "web":
     if (root / "reuse_web").exists():
@@ -46,10 +54,24 @@ elif kind == "firefox":
     if (root / "fail_browser").exists():
         print("Could not open the dedicated profile", file=sys.stderr, flush=True)
         sys.exit(12)
+    if (root / "early_browser_exit").exists():
+        sys.exit(0)
     assert sys.argv[-1].startswith("http://127.0.0.1:8081/?launch=")
     profile = Path(sys.argv[sys.argv.index("--profile") + 1])
     assert 'user_pref("network.proxy.type", 0);' in (profile / "user.js").read_text()
+    if (root / "defer_page_ready").exists():
+        (root / "browser_started").touch()
+    while (root / "defer_page_ready").exists():
+        if (root / "close_browser").exists():
+            sys.exit(0)
+        time.sleep(0.03)
+    launch_id = sys.argv[-1].split("?launch=")[1]
+    web_log = root / f"home/.local/state/fr5-traction/logs/web_{launch_id}.log"
+    with web_log.open("a") as log:
+        log.write(f'INFO: 127.0.0.1 - "GET /api/health?launch_ready={launch_id} HTTP/1.1" 200 OK\n')
     (root / "browser_started").touch()
+elif kind == "splash":
+    (root / "splash_arguments").write_text(" ".join(sys.argv[2:]))
 elif kind == "ros":
     count = root / "ros_attempts"
     count.write_text(str(int(count.read_text()) + 1) if count.exists() else "1")
@@ -79,6 +101,7 @@ class TabletStartupTest(unittest.TestCase):
         scripts.mkdir(parents=True)
         self.launcher = scripts / "tablet_start.sh"
         shutil.copyfile(ROOT / "scripts/tablet_start.sh", self.launcher)
+        shutil.copyfile(ROOT / "scripts/tablet_kiosk_session.sh", scripts / "tablet_kiosk_session.sh")
         for relative in (
             "ros2_overlay/install/setup.bash",
             "vendor/fairino-python-sdk/linux/fairino/Robot.py",
@@ -89,11 +112,14 @@ class TabletStartupTest(unittest.TestCase):
             path.touch()
         stub = self.root / "stub.py"
         stub.write_text(STUB)
+        (scripts / "tablet_splash.py").write_text(
+            f"import sys\nsys.argv.insert(1, 'splash')\n{STUB}"
+        )
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         for name, kind in (
             ("firefox", "firefox"), ("curl", "curl"), ("timeout", "timeout"),
-            ("snap", "snap"), ("notify-send", "notify-send"), ("zenity", "zenity"),
+            ("snap", "snap"), ("notify-send", "notify-send"), ("zenity", "zenity"), ("openbox", "openbox"),
         ):
             path = bin_dir / name
             path.write_text(
@@ -114,7 +140,7 @@ class TabletStartupTest(unittest.TestCase):
         home.mkdir()
         runtime.mkdir()
         self.environment = dict(
-            os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
+            os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime), DISPLAY=":99",
             STARTUP_FIXTURE=str(self.root), PATH=str(bin_dir) + ":" + os.environ["PATH"],
         )
         self.process = None
@@ -137,11 +163,14 @@ class TabletStartupTest(unittest.TestCase):
         self.output.close()
         self.temp.cleanup()
 
-    def start(self):
+    def launch(self, *arguments):
         self.process = subprocess.Popen(
-            ["bash", str(self.launcher)], env=self.environment,
+            ["bash", str(self.launcher), *arguments], env=self.environment,
             stdout=self.output, stderr=subprocess.STDOUT, start_new_session=True,
         )
+
+    def start(self, *arguments):
+        self.launch(*arguments)
         self.wait_for(lambda: (self.root / "browser_started").exists())
 
     def wait_for(self, condition, timeout=10):
@@ -176,6 +205,58 @@ class TabletStartupTest(unittest.TestCase):
         self.assertIsNone(self.process.poll())
         (self.root / "close_browser").touch()
         self.assertEqual(0, self.process.wait(timeout=8))
+
+    def test_kiosk_splash_covers_startup_until_browser_acknowledges_the_page(self):
+        (self.root / "defer_page_ready").touch()
+        (self.root / "robot_ready").touch()
+        (self.root / "sdk_ready").touch()
+        self.start("--kiosk")
+        self.wait_for(lambda: (self.root / "splash_arguments").exists())
+        self.assertEqual("--fullscreen", (self.root / "splash_arguments").read_text())
+        self.wait_for(lambda: (self.root / "openbox_pid").exists())
+        splash_pid = int((self.root / "splash_pid").read_text())
+        os.kill(splash_pid, 0)
+        self.assertEqual(0, self.attempts())
+        (self.root / "defer_page_ready").unlink()
+        self.wait_for(lambda: "机械臂驱动已连接" in self.startup_log())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(splash_pid, 0)
+        (self.root / "close_browser").touch()
+        self.assertEqual(0, self.process.wait(timeout=8))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "openbox_pid").read_text()), 0)
+
+    def test_kiosk_preload_exit_stays_in_session_and_retries_only_on_request(self):
+        (self.root / "early_browser_exit").touch()
+        (self.root / "robot_ready").touch()
+        (self.root / "sdk_ready").touch()
+        self.launch("--kiosk")
+        self.wait_for(lambda: (self.root / "recovery_log").exists())
+        log = Path((self.root / "recovery_log").read_text()).read_text()
+        self.assertIn("页面载入前退出（退出码 0）", log)
+        openbox_pid = (self.root / "openbox_pid").read_text()
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(0, self.attempts())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "web_pid").read_text()), 0)
+        (self.root / "early_browser_exit").unlink()
+        (self.root / "recovery_choice").write_text("10")
+        self.wait_for(lambda: "机械臂驱动已连接" in self.startup_log())
+        self.assertEqual(openbox_pid, (self.root / "openbox_pid").read_text())
+        self.assertEqual(1, self.attempts())
+        (self.root / "close_browser").touch()
+        self.assertEqual(0, self.process.wait(timeout=8))
+
+    def test_kiosk_retains_login_when_recovery_window_cannot_open(self):
+        (self.root / "fail_browser").touch()
+        (self.root / "fail_recovery").touch()
+        self.launch("--kiosk")
+        self.wait_for(lambda: (self.root / "recovery_log").exists())
+        path = Path((self.root / "recovery_log").read_text())
+        self.wait_for(lambda: "Ctrl+Alt+F3" in path.read_text())
+        self.assertIn("Could not open the dedicated profile", path.read_text())
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(0, self.attempts())
 
     def test_existing_manual_workstation_does_not_start_another_desktop(self):
         (self.root / "reuse_web").touch()

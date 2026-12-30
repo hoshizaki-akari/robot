@@ -48,7 +48,7 @@ sudo apt-get update
 sudo apt-get install -y \
   build-essential curl git psmisc python3-pip python3-rosdep python3-venv \
   xdg-user-dirs \
-  python3-colcon-common-extensions zenity \
+  python3-colcon-common-extensions zenity python3-gi gir1.2-gtk-3.0 openbox \
   ros-humble-ament-cmake ros-humble-ament-index-python \
   ros-humble-controller-manager-msgs ros-humble-geometry-msgs \
   ros-humble-launch ros-humble-launch-ros ros-humble-rclcpp \
